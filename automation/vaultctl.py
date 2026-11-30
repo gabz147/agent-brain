@@ -134,11 +134,15 @@ def default_evidence(units):
 
 def refuse_trivial(vault, args):
     """A trivial disposition must not hide durable work done since this turn's last checkpoint."""
-    if args.source != "claude" or not args.transcript:
+    if args.source not in ("claude", "antigravity") or not args.transcript:
         return
-    from vault_hooks import latest_turn, signals, since_acknowledgment
-    rows, _ = since_acknowledgment(vault, args.session, latest_turn(args.transcript))
-    evidence = signals(rows) if rows else {"writes": [], "durable": 0}
+    from vault_hooks import antigravity_signals, latest_antigravity_turn, latest_turn, signals, since_acknowledgment
+    if args.source == "antigravity":
+        rows, _ = since_acknowledgment(vault, args.session, latest_antigravity_turn(args.transcript), provider="antigravity")
+        evidence = antigravity_signals(rows) if rows else {"writes": [], "durable": 0}
+    else:
+        rows, _ = since_acknowledgment(vault, args.session, latest_turn(args.transcript), provider="claude")
+        evidence = signals(rows) if rows else {"writes": [], "durable": 0}
     if evidence["writes"] or evidence["durable"]:
         raise VaultError(f"--trivial refused: this turn has {len(evidence['writes'])} vault/project writes and "
                          f"{evidence['durable']} durable commands since its last checkpoint; record them as a captured session")
@@ -344,11 +348,11 @@ def main(argv=None):
     helper.add_argument("topic", choices=("write",))
     helper.add_argument("sections", nargs="*")
     context = sub.add_parser("checkpoint-context", help="Event days and times of the current transcript turn")
-    context.add_argument("--source", choices=("claude", "codex"), required=True)
+    context.add_argument("--source", choices=("claude", "codex", "antigravity"), required=True)
     context.add_argument("--session", required=True)
     context.add_argument("--transcript", required=True)
-    command = sub.add_parser("checkpoint", help="Append a verified daily session: from a transcript (claude, codex) or attested by any agent")
-    command.add_argument("--source", "--agent", dest="source", help="Agent id: claude or codex with --transcript; any lowercase id otherwise")
+    command = sub.add_parser("checkpoint", help="Append a verified daily session: from a transcript (claude, codex, antigravity) or attested by any agent")
+    command.add_argument("--source", "--agent", dest="source", help="Agent id: claude, codex or antigravity with --transcript; any lowercase id otherwise")
     command.add_argument("--session", help="Client session id; generated when omitted without a transcript")
     command.add_argument("--transcript", help="Transcript path; binds the receipt to source evidence and verifies the model")
     command.add_argument("--model", help="Verified runtime model id; required without --transcript")
@@ -442,7 +446,7 @@ def main(argv=None):
             payload = load_input(args.input)
         if args.transcript:
             if not args.source or not args.session:
-                raise VaultError("--transcript needs --source claude|codex and --session")
+                raise VaultError("--transcript needs --source claude|codex|antigravity and --session")
             receipt = checkpoint(vault, args, payload)
         else:
             receipt = attested_checkpoint(vault, args, payload)

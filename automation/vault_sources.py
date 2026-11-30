@@ -77,7 +77,7 @@ def stream_units(path, provider, session_id=None, fragment_chars=16000):
             except (ValueError, UnicodeError) as exc:
                 raise VaultError(f"Malformed transcript JSON at byte {start}") from exc
             kind = item.get("type")
-            stamp = local_stamp(item.get("timestamp")) or last_stamp
+            stamp = local_stamp(item.get("timestamp") or item.get("created_at")) or last_stamp
             if stamp:
                 last_stamp = stamp
             role = None
@@ -129,6 +129,28 @@ def stream_units(path, provider, session_id=None, fragment_chars=16000):
                 role, text = kind, blocks(message.get("content"))
                 if kind == "user" and item.get("origin", {}).get("kind") == "human":
                     turn_key = str(item.get("uuid") or item.get("timestamp") or start)
+            elif provider == "antigravity":
+                if kind == "USER_INPUT":
+                    role = "user"
+                    text = item.get("content") if isinstance(item.get("content"), str) else blocks(item.get("content"))
+                    if item.get("source") in (None, "USER_EXPLICIT"):
+                        step = item.get("step_index")
+                        turn_key = str(step if step is not None else (item.get("created_at") or start))
+                elif kind == "PLANNER_RESPONSE":
+                    model = item.get("model")
+                    if isinstance(model, str) and model.strip() and model.strip().lower() != "auto":
+                        actual_model = model.strip()
+                    parts = []
+                    if isinstance(item.get("content"), str) and item["content"].strip():
+                        parts.append(item["content"])
+                    if item.get("tool_calls"):
+                        parts.append(json.dumps(item["tool_calls"], ensure_ascii=False))
+                    # Never retain thinking / hidden reasoning.
+                    role, text = "assistant", "\n".join(parts)
+                elif kind == "GENERIC":
+                    role, text = "tool_result", str(item.get("content") or "")
+                else:
+                    continue
             else:
                 raise VaultError("Unknown source provider")
             if session_id and actual_session and actual_session != session_id:

@@ -239,6 +239,8 @@ def installation(home, vault, replace=False, client="both"):
         if hooks and hooks["format"] == "codex-hooks-json":
             shell_log = bool((read_config(home).get("hooks") or {}).get("shell_log"))
             merge_codex_hooks(home, add, replace, adapter, shell_log)
+        elif hooks and hooks["format"] == "antigravity-hooks-json":
+            merge_antigravity_hooks(home, add, replace, adapter)
         target = instructions_path(adapter, home)
         text = render_file(adapter)
         if target.exists():
@@ -373,6 +375,38 @@ def merge_codex_hooks(home, add, replace, adapter, shell_log=False):
         hook["command"] = shell_command([sys.executable, str(scripts / name), *hook.pop("args", [])])
         return name
     merge_hook_groups(data.setdefault("hooks", {}), snippet, render, replace)
+    add(target, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode(), merge=True)
+
+
+def merge_antigravity_hooks(home, add, replace, adapter):
+    """Agent Brain's named hook bundle merged into ~/.gemini/config/hooks.json, keeping all unrelated bundles."""
+    target = expand(adapter["hooks"]["path"], home)
+    scripts = expand(adapter["hooks"]["scripts"], home)
+    data = json.loads(target.read_text(encoding="utf-8-sig")) if target.exists() else {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{target} must hold a JSON object")
+    raw = json.loads((REPO / adapter["hooks"]["snippet"]).read_text(encoding="utf-8"))
+    bundle = raw.get("bundle", "agent-brain-vault")
+    rendered = {}
+    for event, entries in raw["hooks"].items():
+        if not isinstance(entries, list):
+            raise ValueError(f"Snippet {event} must be an array")
+        out = []
+        for entry in entries:
+            item = json.loads(json.dumps(entry))
+            if "hooks" in item and isinstance(item["hooks"], list):
+                for h in item["hooks"]:
+                    name = h.pop("script")
+                    h["command"] = shell_command([sys.executable, str(scripts / name), *h.pop("args", [])])
+            else:
+                name = item.pop("script")
+                item["command"] = shell_command([sys.executable, str(scripts / name), *item.pop("args", [])])
+            out.append(item)
+        rendered[event] = out
+    if bundle in data and data[bundle] != rendered:
+        if not replace:
+            raise ValueError(f"Existing {bundle} hook bundle differs; review and use --replace-workflow")
+    data[bundle] = rendered
     add(target, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode(), merge=True)
 
 

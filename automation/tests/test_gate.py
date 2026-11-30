@@ -197,5 +197,95 @@ class InstalledCodexHookTests(unittest.TestCase):
             self.assertIn("codex Stop", (home / ".agent-brain/automation/hook-errors.jsonl").read_text(encoding="utf-8"))
 
 
+class InstalledAntigravityHookTests(unittest.TestCase):
+    """The ~/.gemini/config/hooks.json bundle the installer writes, plus antigravity-jsonl transcript verification."""
+
+    def test_installed_antigravity_hooks_and_transcript_round_trip(self):
+        spec = importlib.util.spec_from_file_location("brain_install_agy_gate", REPO / "install.py")
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        with tempfile.TemporaryDirectory(prefix="brain agy hooks ") as tmp:
+            home = Path(tmp).resolve() / "Some User"
+            vault = home / "Brain"
+            hooks_file = home / ".gemini/config/hooks.json"
+            hooks_file.parent.mkdir(parents=True)
+            unrelated = {"PreInvocation": [{"type": "command", "command": "echo kit"}]}
+            hooks_file.write_text(json.dumps({"antigravity-kit-nudge": unrelated}), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                installer.install(home, vault, apply=True, client="antigravity")
+            data = json.loads(hooks_file.read_text(encoding="utf-8"))
+            self.assertEqual(data["antigravity-kit-nudge"], unrelated)
+            bundle = data["agent-brain-vault"]
+            self.assertEqual(set(bundle), {"SessionStart", "PreToolUse", "PostToolUse", "Stop"})
+            self.assertEqual(installer.installation(home, vault, client="antigravity"), {})
+
+            env = {k: v for k, v in os.environ.items() if not k.startswith("BRAIN_") and k not in ("VAULT_AUTOMATION_DIR", "VAULT_AUTOMATION")}
+            env.update(HOME=str(home), USERPROFILE=str(home), PYTHONIOENCODING="utf-8")
+
+            def run(event, payload):
+                entry = bundle[event][0]
+                line = entry["hooks"][0]["command"] if "hooks" in entry else entry["command"]
+                command = f'cmd.exe /C "{line}"' if os.name == "nt" else ["/bin/sh", "-lc", line]
+                return subprocess.run(command, input=json.dumps(payload), capture_output=True, text=True, encoding="utf-8",
+                                      env=env, cwd=str(home), timeout=60)
+
+            transcript = home / "transcript.jsonl"
+            transcript.write_text("\n".join([
+                json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                            "created_at": "2026-11-30T05:40:57Z", "content": "Wire antigravity into agent-brain"}),
+                json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                            "created_at": "2026-11-30T05:41:00Z", "model": "gemini-4-neon-high",
+                            "thinking": "secret reasoning must not leak",
+                            "tool_calls": [{"name": "write_file", "args": {"Path": str(home / "app.py")}}]}),
+                json.dumps({"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                            "created_at": "2026-11-30T05:41:05Z", "model": "gemini-4-neon-high",
+                            "content": "Wired antigravity successfully."}),
+            ]) + "\n", encoding="utf-8")
+
+            started = run("SessionStart", {"conversationId": "ag-1", "cwd": str(home), "modelName": "auto", "transcriptPath": str(transcript)})
+            self.assertEqual(started.returncode, 0, started.stderr)
+            injected = json.loads(started.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("--source antigravity --session ag-1 --transcript", injected)
+            self.assertNotIn("--model auto", injected)
+
+            denied = run("PreToolUse", {"conversationId": "ag-1", "cwd": str(home),
+                                        "toolCall": {"name": "write_file", "args": {"Path": str(vault / "00 - Inbox/Direct.md")}}})
+            self.assertEqual(denied.returncode, 0, denied.stderr)
+            self.assertEqual(json.loads(denied.stdout)["decision"], "deny")
+
+            allowed = run("PreToolUse", {"conversationId": "ag-1", "cwd": str(home),
+                                         "toolCall": {"name": "write_file", "args": {"Path": str(home / "app.py")}}})
+            self.assertEqual(allowed.returncode, 0, allowed.stderr)
+            self.assertEqual(json.loads(allowed.stdout)["decision"], "allow")
+
+            posted = run("PostToolUse", {"conversationId": "ag-1", "cwd": str(home),
+                                         "toolCall": {"name": "write_file", "args": {"Path": str(home / "app.py")}}})
+            self.assertEqual((posted.returncode, posted.stdout.strip()), (0, "{}"))
+
+            stopped = run("Stop", {"conversationId": "ag-1", "cwd": str(home), "modelName": "gemini-4-neon-high",
+                                   "transcriptPath": str(transcript), "continuationActive": False, "terminationReason": "NO_TOOL_CALL"})
+            self.assertEqual(stopped.returncode, 0, stopped.stderr)
+            stop_json = json.loads(stopped.stdout)
+            self.assertEqual(stop_json["decision"], "continue")
+            self.assertIn("--source antigravity --session ag-1 --transcript", stop_json["reason"])
+
+            # Checkpoint using the real antigravity-jsonl transcript verifies the model and satisfies Stop.
+            auto = home / ".agent-brain/automation"
+            cp = subprocess.run([sys.executable, str(auto / "vaultctl.py"),
+                                 "--vault", str(vault), "--state", str(auto / "state-v2"), "--backups", str(home / "Brain Backups/versions"),
+                                 "checkpoint", "--summary", "--source", "antigravity", "--session", "ag-1",
+                                 "--transcript", str(transcript), "--topic", "Wire Antigravity",
+                                 "--done", "Added antigravity adapter and transcript reader"],
+                                capture_output=True, text=True, encoding="utf-8", env=env, timeout=60)
+            self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+            receipt = json.loads(cp.stdout)
+            self.assertEqual(receipt["writer_model"], "gemini-4-neon-high")
+            self.assertEqual(receipt["tier"], "transcript")
+
+            after = run("Stop", {"conversationId": "ag-1", "cwd": str(home), "modelName": "gemini-4-neon-high",
+                                 "transcriptPath": str(transcript), "continuationActive": False, "terminationReason": "NO_TOOL_CALL"})
+            self.assertEqual((after.returncode, after.stdout.strip()), (0, "{}"))
+
+
 if __name__ == "__main__":
     unittest.main()

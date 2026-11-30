@@ -142,6 +142,8 @@ def model_label(model_id):
     if not isinstance(model_id, str) or not model_id.strip():
         raise VaultError("Actual model id is required; do not guess from the client name")
     name = model_id.strip().lower()
+    if name == "auto":
+        raise VaultError("Actual model id is required; 'auto' is a selector, not a verified model")
     if name in SCHEMA["model_labels"]:
         return SCHEMA["model_labels"][name]
     # Client and cloud decorations are not part of the model: a context suffix (`[1m]`), a provider

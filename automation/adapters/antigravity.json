@@ -1,0 +1,41 @@
+{
+  "id": "antigravity",
+  "display": "Antigravity CLI",
+  "detect": {
+    "dirs": [
+      "~/.gemini/antigravity-cli",
+      "~/.gemini/config"
+    ],
+    "binaries": [
+      "agy"
+    ],
+    "env": [
+      "ANTIGRAVITY_CLI_CONFIG_DIR"
+    ]
+  },
+  "instructions": {
+    "path": "~/.gemini/GEMINI.md",
+    "strategy": "marker-block",
+    "tail": "Antigravity CLI: startup brief and checkpoint flags arrive via SessionStart hook; checkpoint on this session's transcript in `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`, model from `PLANNER_RESPONSE.model`."
+  },
+  "skills": [
+    "~/.agents/skills"
+  ],
+  "hooks": {
+    "format": "antigravity-hooks-json",
+    "path": "~/.gemini/config/hooks.json",
+    "snippet": "settings/antigravity-hooks.snippet.json",
+    "scripts": "~/.gemini/config/hooks/vault",
+    "gate_output": "json-decision-continue",
+    "paths": [
+      "toolCall.args.Path"
+    ]
+  },
+  "home_env": null,
+  "home_dir": "~/.gemini",
+  "min_version": null,
+  "docs": "https://antigravity.google",
+  "transcript_adapter": "antigravity-jsonl",
+  "verified_version": "1.5.20",
+  "notes": "Global rules in ~/.gemini/GEMINI.md; skills shared in ~/.agents/skills. Hooks live in ~/.gemini/config/hooks.json under the named bundle key 'agent-brain-vault' (flat handler lists for SessionStart and Stop; matcher groups for PreToolUse and PostToolUse). Payloads use camelCase (conversationId, transcriptPath, modelName, continuationActive, toolCall.args.Path) and return JSON on stdout with exit 0."
+}

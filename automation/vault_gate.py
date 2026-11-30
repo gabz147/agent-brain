@@ -29,7 +29,34 @@ MTIME_FALLBACK_SECONDS = 10
 TURNLOG_DAYS = 7
 
 
+def _normalize_payload(payload):
+    """Map camelCase Antigravity hook payloads onto the canonical snake_case fields without dropping originals."""
+    if not isinstance(payload, dict):
+        raise TypeError("Hook payload must be a JSON object")
+    if not any(k in payload for k in ("conversationId", "transcriptPath", "modelName", "continuationActive", "toolCall")):
+        return payload
+    data = dict(payload)
+    if not data.get("session_id") and data.get("conversationId"):
+        data["session_id"] = data["conversationId"]
+    if not data.get("transcript_path") and data.get("transcriptPath"):
+        data["transcript_path"] = data["transcriptPath"]
+    if not data.get("model") and isinstance(data.get("modelName"), str):
+        model = data["modelName"].strip()
+        if model and model.lower() != "auto":
+            data["model"] = model
+    if "stop_hook_active" not in data and "continuationActive" in data:
+        data["stop_hook_active"] = bool(data["continuationActive"])
+    tool_call = data.get("toolCall")
+    if isinstance(tool_call, dict):
+        if not data.get("tool_name") and tool_call.get("name"):
+            data["tool_name"] = tool_call["name"]
+        if not data.get("tool_input") and isinstance(tool_call.get("args"), dict):
+            data["tool_input"] = tool_call["args"]
+    return data
+
+
 def _key(agent, payload):
+    payload = _normalize_payload(payload)
     session = payload.get("session_id")
     return (source_key(agent, str(session)), str(session)) if session else (None, None)
 
@@ -263,7 +290,11 @@ def controller_commits_since(vault, since):
 
 def stop(vault, agent, payload, current_ms=None, directory=DEFAULT_AUTOMATION, transcript_adapter=None):
     """The checkpoint request text when this session has an unrecorded delta, else ''."""
+    payload = _normalize_payload(payload)
     if os.environ.get("VAULT_AUTOMATION") == "1" or payload.get("stop_hook_active"):
+        return ""
+    reason = payload.get("terminationReason")
+    if isinstance(reason, str) and reason and reason != "NO_TOOL_CALL":
         return ""
     directory = Path(directory)
     toggle = directory / "automation-state.json"
@@ -279,9 +310,10 @@ def stop(vault, agent, payload, current_ms=None, directory=DEFAULT_AUTOMATION, t
     # human boundary) the turn log and git deltas decide, and the request asks for an attested checkpoint.
     turn = None
     transcript = payload.get("transcript_path")
-    if transcript and transcript_adapter == "claude-jsonl":
+    if transcript and transcript_adapter in ("claude-jsonl", "antigravity-jsonl"):
+        provider = "antigravity" if transcript_adapter == "antigravity-jsonl" else "claude"
         try:
-            turn = transcript_delta(vault, session, transcript, current_ms)
+            turn = transcript_delta(vault, session, transcript, current_ms, provider=provider, cwd=payload.get("cwd"))
         except OSError:
             turn = None
     path = gate_path(vault, key)
@@ -369,11 +401,13 @@ def instruction(vault, agent, session, payload, use_transcript=False):
 def emit(dialect, text):
     """(exit code, stdout, stderr) for a Stop request in the agent's hook dialect."""
     if not text:
-        return 0, "", ""
+        return (0, "{}", "") if dialect == "json-decision-continue" else (0, "", "")
     if dialect == "exit2-stdout-async":
         return 2, text, ""
     if dialect in ("json-decision-block", "json-decision-deny"):
         return 0, json.dumps({"decision": "block", "reason": text}), ""
+    if dialect == "json-decision-continue":
+        return 0, json.dumps({"decision": "continue", "reason": text}), ""
     if dialect == "json-followup":
         return 0, json.dumps({"followup_message": text}), ""
     if dialect == "exit1-stderr":
@@ -384,16 +418,27 @@ def emit(dialect, text):
 def hook(agent, event, payload, adapter, vault=None, config=None):
     """One hook invocation for an agent manifest: (exit code, stdout, stderr). Callers fail open on any exception."""
     vault = vault or Vault()
+    payload = _normalize_payload(payload)
     hooks = adapter.get("hooks") or {}
+    antigravity = hooks.get("format") == "antigravity-hooks-json"
     transcript_adapter = adapter.get("transcript_adapter")
     if event == "SessionStart":
-        return 0, session_start(vault, agent, payload, transcript_adapter), ""
+        brief = session_start(vault, agent, payload, transcript_adapter)
+        if antigravity:
+            out = json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": brief}}]}) if brief else "{}"
+            return 0, out, ""
+        return 0, brief, ""
     if event == "PreToolUse":
         refusal = pre_tool(vault, payload, hooks.get("paths"), config)
+        if antigravity:
+            out = json.dumps({"decision": "deny", "reason": refusal.strip()}) if refusal else json.dumps({"decision": "allow"})
+            return 0, out, ""
         return (2, "", refusal) if refusal else (0, "", "")
     if event == "PostToolUse":
         shell_log = bool(((config or {}).get("hooks") or {}).get("shell_log"))
         feedback = post_tool(vault, agent, payload, hooks.get("paths"), shell_log)
+        if antigravity:
+            return 0, "{}", ""
         return (2, "", feedback) if feedback else (0, "", "")
     if event == "Stop":
         return emit(hooks.get("gate_output", "none"), stop(vault, agent, payload, transcript_adapter=transcript_adapter))
