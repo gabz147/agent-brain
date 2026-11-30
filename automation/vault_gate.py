@@ -207,27 +207,45 @@ def session_start(vault, agent, payload, transcript_adapter=None):
     return session_brief(vault, HERE) + ("\n" + line if line else "")
 
 
+def _clean_win_part(part):
+    """Strip NTFS Alternate Data Stream suffixes (`::$DATA`) and Win32 trailing dots/spaces."""
+    return part.split(":", 1)[0].rstrip(". ")
+
+
 def pre_tool(vault, payload, extractors, config=None):
-    """Refusal text when a file tool is about to write a vault note directly, else ''.
+    """Refusal text when a file tool is about to write a vault note or Obsidian plugin directly, else ''.
 
     Only the controller checks the hash, snapshots, signs and timestamps a note, and only it keeps old daily
     sessions immutable; the post-tool check can report a bad write but cannot undo it."""
     if ((config or {}).get("hooks") or {}).get("direct_writes") == "allow":
         return ""
-    refused = []
+    refused, plugins = [], []
     for value in written_paths(payload, extractors):
         try:
             relative = Path(value).resolve().relative_to(vault.root)
         except (OSError, RuntimeError, ValueError):
             continue  # outside the vault
-        if relative.suffix.lower() == ".md" and not any(part.startswith(".") for part in relative.parts):
-            refused.append(relative.as_posix())
-    if not refused:
-        return ""
-    return ("Direct write to a vault note refused: " + ", ".join(refused) + ". Vault notes change only through the shared controller, "
+        clean_parts = tuple(_clean_win_part(part) for part in relative.parts)
+        lower_parts = tuple(part.lower() for part in clean_parts)
+        if len(lower_parts) >= 2 and lower_parts[0] == ".obsidian" and lower_parts[1] in ("plugins", "community-plugins.json"):
+            plugins.append("/".join(clean_parts))
+            continue
+        if clean_parts and clean_parts[-1].lower().endswith(".md") and not any(part.startswith(".") for part in clean_parts):
+            refused.append("/".join(clean_parts))
+    messages = []
+    if refused:
+        messages.append(
+            "Direct write to a vault note refused: " + ", ".join(refused) + ". Vault notes change only through the shared controller, "
             "which checks the hash, snapshots, signs and timestamps them. Write {\"operations\": [...]} to a scratch file and run "
             f'{python_command()} "{HERE / "vaultctl.py"}" commit --model <runtime model id> --reason "<change>" --input <file> '
-            "(a daily session: checkpoint). The Contract's Shared writer section has the format.\n")
+            "(a daily session: checkpoint). The Contract's Shared writer section has the format."
+        )
+    if plugins:
+        messages.append(
+            "Direct write to Obsidian plugin files refused: " + ", ".join(plugins) + ". "
+            "Plugin code and community-plugins.json inside .obsidian/ require explicit user action outside vault hooks."
+        )
+    return ("\n".join(messages) + "\n") if messages else ""
 
 
 def post_tool(vault, agent, payload, extractors, shell_log=False):
@@ -366,7 +384,8 @@ def stop(vault, agent, payload, current_ms=None, directory=DEFAULT_AUTOMATION, t
             state.update(last_delta=delta, last_fired_ms=current_ms)
             atomic_json(path, state)
     activity_feed(vault, directory, session, turn["turn_key"] if turn else None, current_ms)
-    return instruction(vault, agent, session, payload, use_transcript=turn is not None)
+    has_transcript = turn is not None or bool(transcript and transcript_adapter and Path(transcript).is_file())
+    return instruction(vault, agent, session, payload, use_transcript=has_transcript)
 
 
 def activity_feed(vault, directory, session, turn_key, current_ms):

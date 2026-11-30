@@ -406,13 +406,27 @@ def hygiene(vault, fix=False, check_parity=True, home=None):
                     report["repairs"].append("Added index member: " + note.stem)
                 else:
                     report["issues"].append({"path": rel, "problem": "Unindexed note: " + note.stem})
-        for line in revised.splitlines():
+        lines = revised.splitlines(keepends=True)
+        in_fence = False
+        changed_lines = False
+        for idx, raw_line in enumerate(lines):
+            stripped = raw_line.lstrip()
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            line = raw_line.rstrip("\r\n")
             if line.startswith("- ") and "[[" in line and not re.search(r"`\([a-z0-9][a-z0-9 ._-]*\)`\s*$", line):
                 if fix:
-                    revised = revised.replace(line, line.rstrip() + " `(unknown-model)`", 1)
+                    ending = raw_line[len(line):]
+                    lines[idx] = line.rstrip() + " `(unknown-model)`" + ending
+                    changed_lines = True
                     report["repairs"].append("Marked unknown historical index author: " + rel)
                 else:
                     report["issues"].append({"path": rel, "problem": "Index entry lacks an author tag"})
+        if changed_lines:
+            revised = "".join(lines)
         if revised != text:
             operations[rel] = {"path": rel, "expected_sha256": info["sha256"], "content": revised}
     priority = "Active Priorities.md"

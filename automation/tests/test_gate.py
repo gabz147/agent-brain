@@ -142,9 +142,48 @@ class GateTests(Fixture):
     def test_dialects(self):
         self.assertEqual(gate.emit("exit2-stdout-async", "x"), (2, "x", ""))
         self.assertEqual(gate.emit("json-followup", "x"), (0, '{"followup_message": "x"}', ""))
+        self.assertEqual(gate.emit("json-decision-continue", "x"), (0, '{"decision": "continue", "reason": "x"}', ""))
+        self.assertEqual(gate.emit("json-decision-continue", ""), (0, "{}", ""))
         self.assertEqual(gate.emit("exit1-stderr", "x"), (1, "", "x"))
         self.assertEqual(gate.emit("none", "x"), (0, "", ""))
         self.assertEqual(gate.emit("json-decision-block", ""), (0, "", ""))
+
+    def test_pre_tool_blocks_windows_ads_trailing_dots_and_obsidian_plugins(self):
+        extractors = ["tool_input.file_path"]
+        for bad in (
+            str(self.vault.root / "00 - Inbox/brandnew.md::$DATA"),
+            str(self.vault.root / "00 - Inbox/brandnew.md."),
+            str(self.vault.root / "00 - Inbox/brandnew.md "),
+            str(self.vault.root / ".obsidian/plugins/agent-pulse/main.js"),
+            str(self.vault.root / ".obsidian/community-plugins.json"),
+        ):
+            with self.subTest(path=bad):
+                refusal = gate.pre_tool(self.vault, {"cwd": str(self.work), "tool_input": {"file_path": bad}}, extractors)
+                self.assertTrue(refusal, f"Expected refusal for {bad}")
+
+    def test_codex_stop_uses_transcript_when_present_and_refuse_trivial_covers_codex(self):
+        import types, vaultctl
+        rollout = self.base / "codex-rollout.jsonl"
+        rollout.write_text("\n".join([
+            json.dumps({"timestamp": "2026-11-30T05:40:00Z", "type": "session_meta", "payload": {"id": "cx-1"}}),
+            json.dumps({"timestamp": "2026-11-30T05:40:01Z", "type": "turn_context", "payload": {"model": "gpt-6"}}),
+            json.dumps({"timestamp": "2026-11-30T05:40:02Z", "type": "event_msg", "payload": {"type": "user_message", "message": "Fix app.py"}}),
+            json.dumps({"timestamp": "2026-11-30T05:40:05Z", "type": "response_item",
+                        "payload": {"type": "custom_tool_call", "name": "apply_patch", "input": "*** Begin Patch\n*** Add File: app.py\n+x\n*** End Patch\n"}}),
+        ]) + "\n", encoding="utf-8")
+        self.run_hook("PostToolUse", patch_payload(self.work, "cx-1", "app.py"))
+        code, out, _ = gate.emit(
+            "json-decision-block",
+            gate.stop(self.vault, "codex", {"session_id": "cx-1", "cwd": str(self.work), "model": "gpt-6",
+                                            "transcript_path": str(rollout), "stop_hook_active": False},
+                      current_ms=10_000_000, directory=self.directory, transcript_adapter="codex-rollout"),
+        )
+        self.assertEqual(code, 0)
+        self.assertIn(f'--source codex --session cx-1 --transcript "{rollout}"', json.loads(out)["reason"])
+        with self.assertRaises(core.VaultError):
+            vaultctl.refuse_trivial(self.vault, types.SimpleNamespace(source="codex", session="cx-1", transcript=str(rollout)))
+        with self.assertRaises(core.VaultError):
+            vaultctl.refuse_trivial(self.vault, types.SimpleNamespace(source="codex", session="cx-1", transcript=None))
 
 
 class InstalledCodexHookTests(unittest.TestCase):

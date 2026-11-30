@@ -446,7 +446,8 @@ def install(home, vault, apply=False, replace=False, client="both"):
     if migration:
         print("PLAN  Update the contract's legacy timestamp schema rule through the shared writer: " + migration["path"])
     before = {target: target.read_bytes() if target.exists() else None for target in files}
-    backup = home / "Documents/Brain Install Backups" / dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    backup_root = home / ".agent-brain/backups"
+    backup = backup_root / dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     for target, data in files.items():
         print(("WRITE " if apply else "PLAN  ") + str(target))
         if not apply:
@@ -457,6 +458,9 @@ def install(home, vault, apply=False, replace=False, client="both"):
         if target.exists():
             saved = backup / str(len(list(backup.glob("*.bak")))).zfill(4)
             backup.mkdir(parents=True, exist_ok=True)
+            if os.name != "nt":
+                os.chmod(backup_root, 0o700)
+                os.chmod(backup, 0o700)
             shutil.copy2(target, saved.with_suffix(".bak"))
             with (backup / "manifest.jsonl").open("a", encoding="utf-8") as log:
                 log.write(json.dumps({"target": str(target), "backup": saved.with_suffix(".bak").name}) + "\n")

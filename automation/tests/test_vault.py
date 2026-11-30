@@ -744,6 +744,61 @@ class CheapCheckpointTests(Fixture):
         with self.assertRaises(core.VaultError):
             vaultctl.byline("claude")
 
+    def test_commit_and_resume_preserve_interrupted_and_committed_manifests_on_conflict(self):
+        # C-1a: a committed transaction retried after a later edit returns committed and keeps its snapshot intact.
+        a = "02 - Alpha/A.md"
+        b = "02 - Alpha/B.md"
+        note = lambda title: f"---\nstatus: active\nproject: alpha\ntype: reference\nupdated_by: opus 5.5\nupdated: 2026-09-05\n---\n# {title}\n"
+        res = self.vault.commit([{"path": a, "expected_sha256": None, "content": note("A")}], "opus 5.5", "Commit A", transaction_id="tx-c1-committed")
+        self.assertEqual(res["status"], "committed")
+        (self.vault.root / a).write_text(note("A edited externally"), encoding="utf-8")
+        retry = self.vault.commit([{"path": a, "expected_sha256": None, "content": note("A")}], "opus 5.5", "Commit A", transaction_id="tx-c1-committed")
+        self.assertEqual(retry["status"], "committed")
+        manifest = json.loads((self.vault.backups / "tx-c1-committed/manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["status"], "committed")
+
+        # C-1b: an interrupted multi-note commit stays interrupted (never downgraded to abandoned) if note A is edited before resume.
+        real_atomic = core.atomic_bytes
+        target_b = (self.vault.root / b).resolve()
+        def fail_second(path, data):
+            if Path(path).resolve() == target_b:
+                raise OSError("disk full on second note")
+            return real_atomic(path, data)
+        with unittest.mock.patch.object(core, "atomic_bytes", side_effect=fail_second):
+            with self.assertRaises(core.VaultError):
+                self.vault.commit([
+                    {"path": "02 - Alpha/C.md", "expected_sha256": None, "content": note("C")},
+                    {"path": b, "expected_sha256": None, "content": note("B")},
+                ], "opus 5.5", "Pair", transaction_id="tx-c1-interrupted")
+        (self.vault.root / "02 - Alpha/C.md").write_text(note("C edited in Obsidian"), encoding="utf-8")
+        with self.assertRaises(core.Conflict):
+            self.vault.resume("tx-c1-interrupted")
+        manifest2 = json.loads((self.vault.backups / "tx-c1-interrupted/manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest2["status"], "interrupted")
+        self.assertTrue(any(u["transaction_id"] == "tx-c1-interrupted" for u in self.vault.unfinished()))
+
+    def test_hygiene_fix_rewrites_by_line_index_and_skips_fenced_blocks(self):
+        import vault_hygiene
+        sub = self.vault.root / "02 - Alpha/Sub.md"
+        sub.parent.mkdir(parents=True, exist_ok=True)
+        sub.write_text("---\nstatus: active\nproject: alpha\ntype: reference\nupdated_by: opus 5.5\nupdated: 2026-09-05\n---\n# Sub\n", encoding="utf-8")
+        idx = self.vault.root / "02 - Alpha/02 - Alpha.md"
+        idx.write_text(
+            "---\nstatus: active\nproject: alpha\ntype: index\nupdated_by: opus 5.5\nupdated: 2026-09-05\n---\n"
+            "# 02 - Alpha\n\n"
+            "- [[Sub]] — Main spec `(opus 5.5)`\n"
+            "- [[Sub]]\n"
+            "```markdown\n"
+            "- [[Sub]]\n"
+            "```\n",
+            encoding="utf-8",
+        )
+        vault_hygiene.hygiene(self.vault, fix=True, check_parity=False)
+        fixed = idx.read_text(encoding="utf-8")
+        self.assertIn("- [[Sub]] — Main spec `(opus 5.5)`\n", fixed)
+        self.assertIn("- [[Sub]] `(unknown-model)`\n", fixed)
+        self.assertIn("```markdown\n- [[Sub]]\n```", fixed)
+
 
 class RecallMeasurementTests(Fixture):
     def test_handoff_report_and_heading_cases(self):
