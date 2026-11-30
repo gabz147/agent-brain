@@ -132,17 +132,91 @@ def default_evidence(units):
     return [{"unit_id": unit["id"], "quote": unit["text"][:120]}]
 
 
+def _codex_transcript_evidence(vault, args):
+    """Writes and durable commands in the latest Codex turn since its last verified checkpoint."""
+    from vault_hooks import durable_command
+    units = list(stream_units(args.transcript, "codex", args.session))
+    if not units:
+        return {"writes": [], "durable": 0}
+    last_turn = next((u["turn_key"] for u in reversed(units) if u.get("turn_key")), None)
+    if not last_turn:
+        return {"writes": [], "durable": 0}
+    turn_units = [u for u in units if u.get("turn_key") == last_turn]
+    completed = vault.state / "live" / (source_key("codex", args.session) + ".json")
+    through = 0
+    if completed.exists():
+        try:
+            ack = json.loads(read_text(completed))
+            if ack.get("turn_key") == last_turn and any(r["id"] == ack.get("receipt_id") for r in verified_receipts(vault, "codex", args.session)):
+                through = ack.get("through") or 0
+        except (OSError, ValueError):
+            pass
+    writes, durable = [], 0
+    for u in turn_units:
+        if u.get("end", 0) <= through or u.get("role") != "tool_call":
+            continue
+        try:
+            payload = json.loads(u["text"])
+        except ValueError:
+            continue
+        name = payload.get("name") or ""
+        raw_args = payload.get("input") or payload.get("arguments") or ""
+        if name == "apply_patch":
+            from vault_gate import patch_paths
+            writes.extend(p for p in patch_paths(raw_args) if not re.search(r"(?i)[\\/](?:temp|scratchpad)[\\/]", p))
+        elif name in ("shell_command", "exec_command", "shell"):
+            cmd = raw_args
+            if isinstance(raw_args, str) and raw_args.lstrip().startswith("{"):
+                try:
+                    parsed = json.loads(raw_args)
+                    cmd = parsed.get("command") or parsed.get("cmd") or raw_args
+                except ValueError:
+                    pass
+            pieces = [piece for piece in re.split(r"[;\n]|&&|\|\|", str(cmd)) if piece.strip()]
+            if any(durable_command(piece) for piece in pieces):
+                durable += 1
+    return {"writes": writes, "durable": durable}
+
+
+def _turnlog_evidence(vault, args):
+    """Writes and durable commands recorded in state-v2/turnlog since the last verified receipt."""
+    if not args.source or not args.session:
+        return {"writes": [], "durable": 0}
+    from vault_gate import _stamp, turnlog_path
+    key = source_key(args.source, args.session)
+    log = turnlog_path(vault, key)
+    if not log.exists():
+        return {"writes": [], "durable": 0}
+    receipts = verified_receipts(vault, args.source, args.session)
+    covered = max((s for s in (_stamp(r.get("at")) for r in receipts) if s), default=None)
+    writes, durable = [], 0
+    for line in read_text(log).splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        at = _stamp(row.get("at"))
+        if at and (covered is None or at > covered):
+            writes.extend(row.get("paths") or [])
+            if row.get("durable"):
+                durable += 1
+    return {"writes": writes, "durable": durable}
+
+
 def refuse_trivial(vault, args):
     """A trivial disposition must not hide durable work done since this turn's last checkpoint."""
-    if args.source not in ("claude", "antigravity") or not args.transcript:
-        return
     from vault_hooks import antigravity_signals, latest_antigravity_turn, latest_turn, signals, since_acknowledgment
-    if args.source == "antigravity":
-        rows, _ = since_acknowledgment(vault, args.session, latest_antigravity_turn(args.transcript), provider="antigravity")
-        evidence = antigravity_signals(rows) if rows else {"writes": [], "durable": 0}
-    else:
+    evidence = {"writes": [], "durable": 0}
+    if args.transcript and args.source == "claude":
         rows, _ = since_acknowledgment(vault, args.session, latest_turn(args.transcript), provider="claude")
-        evidence = signals(rows) if rows else {"writes": [], "durable": 0}
+        evidence = signals(rows) if rows else evidence
+    elif args.transcript and args.source == "antigravity":
+        rows, _ = since_acknowledgment(vault, args.session, latest_antigravity_turn(args.transcript), provider="antigravity")
+        evidence = antigravity_signals(rows) if rows else evidence
+    elif args.transcript and args.source == "codex":
+        evidence = _codex_transcript_evidence(vault, args)
+    if not evidence["writes"] and not evidence["durable"]:
+        evidence = _turnlog_evidence(vault, args)
     if evidence["writes"] or evidence["durable"]:
         raise VaultError(f"--trivial refused: this turn has {len(evidence['writes'])} vault/project writes and "
                          f"{evidence['durable']} durable commands since its last checkpoint; record them as a captured session")

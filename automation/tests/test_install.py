@@ -318,7 +318,7 @@ class InstallTests(unittest.TestCase):
             self.assertLessEqual(len(boot.read_bytes()), 3700)
             self.assertEqual(schema.read_bytes(), previous_schema)
             self.assertEqual(queue.read_text(), 'pending source\n')
-            self.assertIn(previous_boot, [p.read_bytes() for p in (home / "Documents/Brain Install Backups").rglob("*.bak")])
+            self.assertIn(previous_boot, [p.read_bytes() for p in (home / ".agent-brain/backups").rglob("*.bak")])
 
             source = home / "source.txt"
             source.write_text("A verified source fixture.", encoding="utf-8")

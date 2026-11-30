@@ -130,7 +130,7 @@ workflow replacement if needed. With explicit commands, use
 `--replace-workflow` for both preview and apply.
 
 Replaced files have before-images and a `manifest.jsonl` mapping their original
-paths under `~/Documents/Brain Install Backups/<timestamp>/`. Stop the relevant
+paths under `~/.agent-brain/backups/<timestamp>/`. Stop the relevant
 agent before restoring a selected backup to its recorded path; preserve later
 changes. There is no automatic destructive reset.
 
@@ -171,7 +171,7 @@ Use the user's existing authorization and preferences. Establish the vault locat
 
 For guided installation, use the steps above. The included `install.py` implements the file-copy and settings-merge steps below. Preview with `python install.py --client <agent>` (an id from `automation/adapters/`, a comma list such as `claude,kiro`, `both` for claude,codex, or `all` detected agents); apply with the same selection and `--apply`. Use `python3` on macOS/Linux. `--wizard` offers the official installer for a missing CLI. Brain paths are merged into selected-client settings automatically; `--persist-env` is a legacy Windows option. Setup does not log in, enable community plugins or register tasks. Use the remaining checks below after installation.
 
-Existing differing workflow files cause an error before writes. After reviewing the differences, `--replace-workflow` backs up replaced files outside the vault, updates package files, and merges the shared boot block while retaining client-specific text. Existing vault notes/templates/app settings, custom schema, queues and receipts remain untouched. Conflicting hook definitions require a manual merge. Backups and their target manifest are under `~/Documents/Brain Install Backups/`. This is a per-file atomic installer, not a multi-file transaction: after an interrupted install, rerun it with the same options.
+Existing differing workflow files cause an error before writes. After reviewing the differences, `--replace-workflow` backs up replaced files outside the vault, updates package files, and merges the shared boot block while retaining client-specific text. Existing vault notes/templates/app settings, custom schema, queues and receipts remain untouched. Conflicting hook definitions require a manual merge. Backups and their target manifest are under `~/.agent-brain/backups/`. This is a per-file atomic installer, not a multi-file transaction: after an interrupted install, rerun it with the same options.
 
 ### 1. Check prerequisites and preserve existing files
 

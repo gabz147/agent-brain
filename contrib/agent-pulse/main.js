@@ -33,15 +33,30 @@ const path = require('path');
 const { exec } = require('child_process');
 
 // ---------------------------------------------------------------------
-// Signal-source paths. The automation dir is machine-specific, so it is
-// driven by the same BRAIN_AUTOMATION_DIR env var the rest of agent-brain
-// uses, falling back to ~/.claude/vault-automation. If the automation
-// module isn't installed the dir simply won't exist, and every poll below
-// treats a missing file as "no signal" (never an error) — so the orb just
-// stays idle and the refresh button still works.
+// Signal-source paths. Resolve the automation dir in the same order as
+// hooks/vault/brain_paths.py: BRAIN_AUTOMATION_DIR -> VAULT_AUTOMATION_DIR
+// -> ~/.agent-brain/config.json (automation_dir) -> ~/.agent-brain/automation
+// (when vaultctl.py is present) -> ~/.claude/vault-automation.
 // ---------------------------------------------------------------------
-const AUTOMATION_DIR =
-  process.env.BRAIN_AUTOMATION_DIR || path.join(os.homedir(), '.claude', 'vault-automation');
+function resolveAutomationDir(env = process.env, home = os.homedir()) {
+  const explicit = env.BRAIN_AUTOMATION_DIR || env.VAULT_AUTOMATION_DIR;
+  if (explicit) return explicit;
+  try {
+    const cfgPath = path.join(home, '.agent-brain', 'config.json');
+    const raw = fs.readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, '');
+    const cfg = JSON.parse(raw);
+    if (cfg && typeof cfg.automation_dir === 'string' && cfg.automation_dir.trim()) {
+      return cfg.automation_dir.trim();
+    }
+  } catch {
+    // Missing or unreadable config.json falls through to standard defaults.
+  }
+  const neutral = path.join(home, '.agent-brain', 'automation');
+  if (fs.existsSync(path.join(neutral, 'vaultctl.py'))) return neutral;
+  return path.join(home, '.claude', 'vault-automation');
+}
+
+const AUTOMATION_DIR = resolveAutomationDir();
 const STOP_STATE_PATH = path.join(AUTOMATION_DIR, 'stop-state.json');
 // .drain.lock is the scheduled audit's lock (the name predates the audit-only
 // runner); it is held only while nightly hygiene runs.

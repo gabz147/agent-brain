@@ -491,6 +491,8 @@ class Vault:
                     raise VaultError("Transaction belongs to a different vault")
                 if manifest.get("signer") != signer or manifest.get("reason") != reason:
                     raise VaultError("Transaction identity does not match the prepared commit")
+                if manifest.get("status") == "committed":
+                    return {"status": "committed", "transaction_id": txid, "files": manifest.get("files", [])}
                 # Resume a partial commit from immutable prepared bytes. Do not
                 # re-run a model or apply a newly generated append on retry.
                 prepared = manifest["files"]
@@ -538,11 +540,12 @@ class Vault:
                         applied += (sha(target.read_bytes()) if target.exists() else None) == entry["after_sha256"]
                     except OSError:
                         pass
-                # Nothing written means nothing to resume; a partial write is named so it can be finished.
-                manifest["status"] = "interrupted" if applied else "abandoned"
+                # Nothing written means nothing to resume; once any member was written, never downgrade to abandoned.
+                was_interrupted = manifest.get("status") == "interrupted"
+                manifest["status"] = "interrupted" if (applied or was_interrupted) else "abandoned"
                 manifest["error"] = f"{type(exc).__name__}: {exc}"[:400]
                 atomic_json(manifest_path, manifest)
-                if not applied:
+                if not applied and not was_interrupted:
                     raise
                 kind = Conflict if isinstance(exc, Conflict) else VaultError
                 raise kind(f"Commit {txid} stopped after {applied} of {len(prepared)} notes ({type(exc).__name__}: {exc}). "
