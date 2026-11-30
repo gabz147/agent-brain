@@ -19,7 +19,9 @@ TIER = {True: "hooks: the brief, write checks and checkpoint reminder arrive by 
         False: "instructions only: the agent runs `vaultctl.py session-brief` once and checkpoints when it hands back"}
 DIALECT = {"exit2-stdout-async": "exit 2 with the request on stdout, woken asynchronously",
            "json-decision-block": "JSON `{\"decision\": \"block\", \"reason\": ...}` on exit 0, which continues the turn",
-           "json-decision-deny": "JSON decision on exit 0", "json-followup": "JSON follow-up message",
+           "json-decision-deny": "JSON decision on exit 0",
+           "json-decision-continue": "JSON `{\"decision\": \"continue\", \"reason\": ...}` on exit 0, which continues the turn",
+           "json-followup": "JSON follow-up message",
            "exit1-stderr": "exit 1 with the request on stderr", "none": "no Stop request"}
 
 

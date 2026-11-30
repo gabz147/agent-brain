@@ -1,0 +1,24 @@
+{
+  "_comment": "Agent Brain hooks for ~/.gemini/config/hooks.json under the named bundle key 'agent-brain-vault'. Merge this named bundle alongside existing hooks (such as antigravity-kit); never replace hooks.json wholesale.",
+  "bundle": "agent-brain-vault",
+  "hooks": {
+    "SessionStart": [
+      {"type": "command", "script": "agent-hook.py", "args": ["antigravity", "SessionStart"], "timeout": 10}
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [{"type": "command", "script": "agent-hook.py", "args": ["antigravity", "PreToolUse"], "timeout": 10}]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [{"type": "command", "script": "agent-hook.py", "args": ["antigravity", "PostToolUse"], "timeout": 10}]
+      }
+    ],
+    "Stop": [
+      {"type": "command", "script": "agent-hook.py", "args": ["antigravity", "Stop"], "timeout": 30}
+    ]
+  }
+}

@@ -125,29 +125,133 @@ def pending_agents(rows, current_ms):
     return pending
 
 
-def since_acknowledgment(vault, session_id, rows):
+def latest_antigravity_turn(path, initial_bytes=256 * 1024):
+    """Expand the tail of an Antigravity transcript.jsonl until the latest USER_EXPLICIT USER_INPUT boundary."""
+    with Path(path).open("rb") as transcript:
+        transcript.seek(0, 2)
+        size = transcript.tell()
+        length = min(initial_bytes, size)
+        while length:
+            start = max(0, size - length)
+            transcript.seek(start)
+            if start:
+                transcript.readline()
+            position = transcript.tell()
+            rows = []
+            for raw in transcript:
+                position += len(raw)
+                if not raw.endswith(b"\n"):
+                    continue
+                try:
+                    row = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    continue
+                if row.get("type") not in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC"):
+                    continue
+                row["_end"] = position
+                rows.append(row)
+            boundary = next((i for i in range(len(rows) - 1, -1, -1)
+                             if rows[i].get("type") == "USER_INPUT" and rows[i].get("source") in (None, "USER_EXPLICIT")), None)
+            if boundary is not None:
+                return rows[boundary:]
+            if start == 0:
+                return []
+            length = min(size, length * 2)
+    return []
+
+
+def _unquote(value):
+    text = str(value or "").strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+        return text[1:-1]
+    return text
+
+
+def _is_temp_write(path, cwd=None):
+    parts = [p.lower() for p in Path(path).parts]
+    if "scratchpad" in parts:
+        return True
+    if cwd:
+        try:
+            import tempfile
+            p, c, tmp = Path(path).resolve(), Path(cwd).resolve(), Path(tempfile.gettempdir()).resolve()
+            return tmp in p.parents and not (c == tmp or tmp in c.parents)
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return bool(re.search(r"(?i)[\\/](?:temp|scratchpad)[\\/]", path))
+
+
+def antigravity_signals(rows, cwd=None):
+    writes, shells, durable, text_chars, call_count, delegated = [], [], [], 0, 0, False
+    for row in rows[1:]:
+        if row.get("type") != "PLANNER_RESPONSE":
+            continue
+        content = row.get("content")
+        if isinstance(content, str):
+            text_chars += len(content)
+        for call in row.get("tool_calls") or []:
+            if not isinstance(call, dict):
+                continue
+            call_count += 1
+            name, args = call.get("name"), call.get("args") or {}
+            if not isinstance(args, dict):
+                continue
+            if name in ("write_file", "edit_file"):
+                path = _unquote(args.get("Path") or args.get("path"))
+                if path and not _is_temp_write(path, cwd):
+                    writes.append(path)
+            elif name == "run_command":
+                command = _unquote(args.get("CommandLine") or args.get("command"))
+                pieces = [piece for piece in re.split(r"[;\n]|&&|\|\|", command) if piece.strip()]
+                if pieces and not all(READ_ONLY.match(piece) for piece in pieces):
+                    shells.append(command)
+                if any(durable_command(piece) for piece in pieces):
+                    durable.append(command)
+            elif name in ("invoke_subagent", "run_workflow"):
+                delegated = True
+    return {"writes": writes, "mutating_shells": len(shells), "durable": len(durable), "text_chars": text_chars,
+            "tool_calls": call_count, "delegated": delegated,
+            "substantive": bool(writes or durable or len(shells) >= 3 or (text_chars >= 1500 and (call_count >= 5 or delegated)))}
+
+
+def since_acknowledgment(vault, session_id, rows, provider="claude"):
     """Rows after this turn's verified checkpoint (all rows when none), plus that checkpoint's end offset."""
     if not rows:
         return rows, None
-    turn_key = str(rows[0].get("uuid") or rows[0].get("timestamp"))
-    completed = vault.state / "live" / (source_key("claude", session_id) + ".json")
+    if provider == "antigravity":
+        step = rows[0].get("step_index")
+        turn_key = str(step if step is not None else rows[0].get("created_at"))
+    else:
+        turn_key = str(rows[0].get("uuid") or rows[0].get("timestamp"))
+    completed = vault.state / "live" / (source_key(provider, session_id) + ".json")
     if completed.exists():
         acknowledgment = json.loads(read_text(completed))
-        if acknowledgment.get("turn_key") == turn_key and any(r["id"] == acknowledgment.get("receipt_id") for r in verified_receipts(vault, "claude", session_id)):
+        if acknowledgment.get("turn_key") == turn_key and any(r["id"] == acknowledgment.get("receipt_id") for r in verified_receipts(vault, provider, session_id)):
             through = acknowledgment.get("through") or 0
             return [rows[0]] + [r for r in rows[1:] if r.get("_end", 0) > through], through
     return rows, None
 
 
-def transcript_delta(vault, session_id, transcript, current_ms):
-    """What the latest human turn of a Claude transcript still owes a checkpoint, or None when it has no human turn.
+def transcript_delta(vault, session_id, transcript, current_ms, provider="claude", cwd=None):
+    """What the latest human turn of a transcript still owes a checkpoint, or None when it has no human turn.
 
     Raises OSError when the transcript cannot be read; the caller then falls back to the turn log and git."""
+    if provider == "antigravity":
+        rows = latest_antigravity_turn(transcript)
+        if not rows:
+            return None
+        step = rows[0].get("step_index")
+        turn_key = str(step if step is not None else rows[0].get("created_at"))
+        rows, through = since_acknowledgment(vault, session_id, rows, provider="antigravity")
+        evidence = antigravity_signals(rows, cwd=cwd)
+        durable = bool(evidence["writes"] or evidence["durable"])
+        substantive = evidence["substantive"] and not (through is not None and not durable)
+        return {"turn_key": turn_key, "through": through, "substantive": substantive}
     rows = latest_turn(transcript)
     if not rows:
         return None
     turn_key = str(rows[0].get("uuid") or rows[0].get("timestamp"))
-    rows, through = since_acknowledgment(vault, session_id, rows)
+    rows, through = since_acknowledgment(vault, session_id, rows, provider="claude")
     evidence = signals(rows)
     durable = bool(evidence["writes"] or evidence["durable"])
     # After this turn's checkpoint, only later writes or durable commands count.

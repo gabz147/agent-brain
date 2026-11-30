@@ -53,8 +53,8 @@ def main(argv):
         adapter = vault_adapters.load(directory / "adapters")[agent]
         code, out, err = vault_gate.hook(agent, event, json.loads(raw or "{}"), adapter, config=config())
         watchdog.cancel()
-        # Only the controller's own request or validation feedback leaves the hook; anything else fails open.
-        if event == "Stop" and out and PREFIX not in out and PREFIX not in err:
+        # Only the controller's own request, an empty JSON no-op, or validation feedback leaves the hook; anything else fails open.
+        if event == "Stop" and out and out.strip() != "{}" and PREFIX not in out and PREFIX not in err:
             return 0
         if out:
             sys.stdout.write(out if out.endswith("\n") else out + "\n")

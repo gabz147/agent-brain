@@ -142,7 +142,8 @@
           "type": "string",
           "enum": [
             "claude-settings-json",
-            "codex-hooks-json"
+            "codex-hooks-json",
+            "antigravity-hooks-json"
           ]
         },
         "path": {
@@ -163,6 +164,7 @@
             "exit2-stdout-async",
             "json-decision-block",
             "json-decision-deny",
+            "json-decision-continue",
             "json-followup",
             "exit1-stderr",
             "none"
@@ -172,7 +174,7 @@
           "type": "array",
           "items": {
             "type": "string",
-            "pattern": "^(apply_patch:)?[a-z_]+(\\[\\])?(\\.[a-z_]+(\\[\\])?)*$"
+            "pattern": "^(apply_patch:)?[A-Za-z_]+(\\[\\])?(\\.[A-Za-z_]+(\\[\\])?)*$"
           }
         }
       }
@@ -231,6 +233,7 @@
       "enum": [
         "claude-jsonl",
         "codex-rollout",
+        "antigravity-jsonl",
         null
       ]
     },
