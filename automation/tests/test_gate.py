@@ -325,6 +325,242 @@ class InstalledAntigravityHookTests(unittest.TestCase):
                                  "transcriptPath": str(transcript), "continuationActive": False, "terminationReason": "NO_TOOL_CALL"})
             self.assertEqual((after.returncode, after.stdout.strip()), (0, "{}"))
 
+    def test_antigravity_subagents_skip_brief_and_stop_but_keep_write_guard(self):
+        adapter = vault_adapters.load()["antigravity"]
+        with tempfile.TemporaryDirectory(prefix="brain agy sub ") as tmp:
+            base = Path(tmp).resolve()
+            vault_dir = base / "Brain"
+            (vault_dir / "VAULT-INDEX.md").parent.mkdir(parents=True)
+            (vault_dir / "VAULT-INDEX.md").write_text(NOTE, encoding="utf-8")
+            ws = base / "repo"
+            ws.mkdir()
+            v = core.Vault(root=vault_dir, state=base / "state", backups=base / "backups")
+
+            # 1. Subagent SessionStart before transcript steps exist (empty lastUserInput, workspacePaths URI).
+            code, out, _ = gate.hook("antigravity", "SessionStart", {
+                "conversationId": "sub-early", "workspacePaths": [ws.as_uri()],
+                "lastUserInput": "", "transcriptPath": str(base / "missing.jsonl"),
+            }, adapter, vault=v)
+            self.assertEqual((code, out), (0, "{}"))
+
+            # 2. Subagent transcript (opens with SYSTEM_MESSAGE, no USER_INPUT) that wrote a project file.
+            sub_tx = base / "sub_transcript.jsonl"
+            sub_tx.write_text("\n".join([
+                json.dumps({"step_index": 0, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE",
+                            "created_at": "2026-12-05T17:00:00Z", "content": "injected"}),
+                json.dumps({"step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                            "created_at": "2026-12-05T17:00:01Z", "content": "Worker task brief"}),
+                json.dumps({"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                            "created_at": "2026-12-05T17:00:02Z", "model": "gemini-4-hydrogen",
+                            "tool_calls": [{"name": "write_file", "args": {"Path": str(ws / "worker.py")}}]}),
+                json.dumps({"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                            "created_at": "2026-12-05T17:00:05Z", "model": "gemini-4-hydrogen", "content": "Done."}),
+            ]) + "\n", encoding="utf-8")
+
+            self.assertEqual(gate.hook("antigravity", "SessionStart", {
+                "conversationId": "sub-tx", "workspacePaths": [ws.as_uri()], "transcriptPath": str(sub_tx),
+            }, adapter, vault=v), (0, "{}", ""))
+            self.assertEqual(gate.hook("antigravity", "PostToolUse", {
+                "conversationId": "sub-tx", "workspacePaths": [ws.as_uri()], "transcriptPath": str(sub_tx),
+                "toolCall": {"name": "write_file", "args": {"Path": str(ws / "worker.py")}},
+            }, adapter, vault=v), (0, "{}", ""))
+            self.assertEqual(gate.hook("antigravity", "Stop", {
+                "conversationId": "sub-tx", "workspacePaths": [ws.as_uri()], "transcriptPath": str(sub_tx),
+                "continuationActive": False, "terminationReason": "NO_TOOL_CALL",
+            }, adapter, vault=v), (0, "{}", ""))
+
+            # 3. parentConversationId also marks a subagent, while PreToolUse still blocks direct vault writes.
+            self.assertEqual(gate.hook("antigravity", "SessionStart", {
+                "conversationId": "sub-parent", "parentConversationId": "main-1", "cwd": str(ws),
+            }, adapter, vault=v), (0, "{}", ""))
+            _, deny_out, _ = gate.hook("antigravity", "PreToolUse", {
+                "conversationId": "sub-tx", "workspacePaths": [ws.as_uri()], "transcriptPath": str(sub_tx),
+                "toolCall": {"name": "write_file", "args": {"Path": str(vault_dir / "00 - Inbox/SubDirect.md")}},
+            }, adapter, vault=v)
+            self.assertEqual(json.loads(deny_out)["decision"], "deny")
+
+    def test_antigravity_failed_tools_wrapper_stripping_and_redaction(self):
+        import vault_hooks
+        import vault_sources
+        with tempfile.TemporaryDirectory(prefix="brain agy parse ") as tmp:
+            base = Path(tmp).resolve()
+            tx = base / "transcript_full.jsonl"
+            tx.write_text("\n".join([
+                json.dumps({
+                    "step_index": 0, "source": "CORTEX_STEP_SOURCE_USER_EXPLICIT", "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                    "status": "DONE", "created_at": "2026-12-05T18:00:00Z",
+                    "content": ("<USER_REQUEST>\nCheck deploy logs\n</USER_REQUEST>\n"
+                                "<ADDITIONAL_METADATA>\n2026-12-05\n</ADDITIONAL_METADATA>\n"
+                                "<USER_SETTINGS_CHANGE>\nModel changed\n</USER_SETTINGS_CHANGE>"
+                                "The following is a <SYSTEM_MESSAGE> injected:\n<SYSTEM_MESSAGE>Brain brief</SYSTEM_MESSAGE>"),
+                }),
+                json.dumps({"step_index": 1, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE",
+                            "status": "DONE", "created_at": "2026-12-05T18:00:01Z", "content": "Hook brief"}),
+                json.dumps({
+                    "step_index": 2, "source": "CORTEX_STEP_SOURCE_MODEL", "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                    "status": "DONE", "created_at": "2026-12-05T18:00:02Z", "model": "gemini-4-carbon-high",
+                    "tool_calls": [
+                        {"name": "write_file", "args": {"Path": str(base / "denied.md")}},
+                        {"name": "run_command", "args": {"CommandLine": "git push origin main"}},
+                    ],
+                }),
+                json.dumps({
+                    "step_index": 3, "source": "MODEL", "type": "GENERIC", "status": "ERROR",
+                    "error": "tool call denied by pre-tool hook", "created_at": "2026-12-05T18:00:03Z",
+                    "content": "Created At: 2026-12-05\nCompleted At: 2026-12-05\nEncountered error",
+                }),
+                json.dumps({
+                    "step_index": 4, "source": "CORTEX_STEP_SOURCE_MODEL", "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+                    "status": "DONE", "created_at": "2026-12-05T18:00:04Z",
+                    "content": "Created At: 2026-12-05\nCompleted At: 2026-12-05\nCommand exited with code 1.\nfatal: rejected",
+                }),
+                json.dumps({
+                    "step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "CANCELED",
+                    "created_at": "2026-12-05T18:00:05Z", "model": "gemini-4-carbon-high",
+                    "tool_calls": [{"name": "write_file", "args": {"Path": str(base / "canceled.py")}}],
+                }),
+                json.dumps({
+                    "step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": "2026-12-05T18:00:06Z", "model": "gemini-4-carbon-high",
+                    "content": "Both actions failed; nothing changed.",
+                }),
+            ]) + "\n", encoding="utf-8")
+
+            rows = vault_hooks.latest_antigravity_turn(tx)
+            sig = vault_hooks.antigravity_signals(rows, cwd=base)
+            self.assertEqual(sig["writes"], [])
+            self.assertEqual(sig["durable"], 0)
+            self.assertFalse(sig["substantive"])
+
+            units = list(vault_sources.stream_units(tx, "antigravity"))
+            self.assertEqual(units[0]["role"], "user")
+            self.assertEqual(units[0]["text"], "Check deploy logs")
+            self.assertNotIn("Brain brief", "\n".join(u["text"] for u in units))
+            tool_texts = [u["text"] for u in units if u["role"] == "tool_result"]
+            self.assertTrue(any("fatal: rejected" in t and "Created At:" not in t for t in tool_texts))
+
+        # Construct token shapes dynamically so repository secret scanners never match test literals.
+        pem = "-----BEGIN " + "EC PRIVATE KEY-----\nMIIBMz...\n-----END " + "EC PRIVATE KEY-----"
+        gh_pat = "github_pat_" + ("A1b2_" * 6)
+        g_key = "AIza" + ("B" * 35)
+        aws_key = "AKIA" + ("9" * 16)
+        jwt = "eyJhbGciOi" + "." + "eyJzdWIiOi" + "." + ("S1g_" * 5)
+        raw_secret = (
+            f"url=https://admin:hunter42pass@db.example.com/app "
+            f"keep_url=https://admin:<token>@db.example.com/app "
+            f"OPENAI_API_KEY='realSecretValue123' EXAMPLE_TOKEN=$EXAMPLE_TOKEN "
+            f"Authorization: Bearer superSecretBearerToken999 keep_bearer: Bearer $BEARER_ENV "
+            f"{pem} {gh_pat} {g_key} {aws_key} {jwt} <private>never log this</private> tail <private>unclosed"
+        )
+        cleaned = vault_sources.clean_text(raw_secret)
+        for leaked in ("hunter42pass", "realSecretValue123", "superSecretBearerToken999",
+                       "MIIBMz", gh_pat, g_key, aws_key, jwt, "never log this", "unclosed"):
+            self.assertNotIn(leaked, cleaned)
+        self.assertIn("https://admin:<token>@db.example.com/app", cleaned)
+        self.assertIn("EXAMPLE_TOKEN=$EXAMPLE_TOKEN", cleaned)
+        self.assertIn("Bearer $BEARER_ENV", cleaned)
+
+    @unittest.skipUnless(shutil.which("agy"), "agy CLI not installed")
+    def test_real_agy_cli_end_to_end_with_mock_gemini(self):
+        import http.server
+        import threading
+
+        spec = importlib.util.spec_from_file_location("brain_install_agy_e2e", REPO / "install.py")
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+
+        scripted = []
+        agent_requests = []
+
+        class MockGemini(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("content-length", 0))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                if body.get("tools"):
+                    agent_requests.append(body)
+                    turn = scripted.pop(0) if scripted else {"text": "Done."}
+                else:
+                    turn = {"text": "Mock title"}
+                parts = [{"functionCall": turn["functionCall"]}] if "functionCall" in turn else [{"text": turn["text"]}]
+                payload = {
+                    "candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": "STOP", "index": 0}],
+                    "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 2, "totalTokenCount": 12},
+                    "modelVersion": "gemini-mock",
+                }
+                if "streamGenerateContent" in self.path:
+                    self.send_response(200)
+                    self.send_header("content-type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(f"data: {json.dumps(payload)}\r\n\r\n".encode())
+                else:
+                    self.send_response(200)
+                    self.send_header("content-type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps(payload).encode())
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockGemini)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="brain-agy-e2e-") as tmp:
+                home = Path(tmp).resolve()
+                vault = home / "Brain"
+                ws = home / "workspace"
+                ws.mkdir(parents=True)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    installer.install(home, vault, apply=True, client="antigravity")
+
+                env = {k: v for k, v in os.environ.items() if not k.startswith("BRAIN_") and k not in ("VAULT_AUTOMATION_DIR", "VAULT_AUTOMATION")}
+                env.update(
+                    HOME=str(home),
+                    USERPROFILE=str(home),
+                    PYTHONIOENCODING="utf-8",
+                    GEMINI_API_KEY="mock-gemini-key",
+                    GOOGLE_GEMINI_BASE_URL=f"http://127.0.0.1:{server.server_port}",
+                )
+                agy_bin = shutil.which("agy")
+
+                # Run 1: direct vault write is denied by PreToolUse, and denied write does NOT trigger Stop continuation.
+                blocked_note = vault / "00 - Inbox/Direct.md"
+                scripted.extend([
+                    {"functionCall": {"name": "write_file", "args": {"Path": str(blocked_note), "Content": "bad"}}},
+                    {"text": "Write was refused by hook."},
+                ])
+                r1 = subprocess.run(
+                    [agy_bin, "--settings", '{"modelProvider":"gemini"}', "--dangerously-skip-permissions",
+                     "-p", "Try writing a vault note directly", "--output-format", "stream-json"],
+                    cwd=str(ws), env=env, capture_output=True, text=True, encoding="utf-8", timeout=60,
+                )
+                self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+                self.assertFalse(blocked_note.exists())
+                self.assertEqual(len(agent_requests), 2, "Denied write should not trigger a 3rd Stop continuation call")
+                first_texts = [p.get("text", "") for c in agent_requests[0].get("contents", []) for p in c.get("parts", [])]
+                self.assertTrue(any("--source antigravity --session" in t for t in first_texts))
+
+                # Run 2: real project write succeeds and Stop continues the turn to request a checkpoint.
+                agent_requests.clear()
+                app_py = ws / "app.py"
+                scripted.extend([
+                    {"functionCall": {"name": "write_file", "args": {"Path": str(app_py), "Content": "x = 1\n"}}},
+                    {"text": "Created app.py."},
+                    {"text": "Checkpoint prompt received."},
+                ])
+                r2 = subprocess.run(
+                    [agy_bin, "--settings", '{"modelProvider":"gemini"}', "--dangerously-skip-permissions",
+                     "-p", "Create app.py in workspace", "--output-format", "stream-json"],
+                    cwd=str(ws), env=env, capture_output=True, text=True, encoding="utf-8", timeout=60,
+                )
+                self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+                self.assertTrue(app_py.is_file())
+                self.assertEqual(len(agent_requests), 3, "Expected Stop hook to continue the turn for checkpointing")
+                third_texts = [p.get("text", "") for c in agent_requests[2].get("contents", []) for p in c.get("parts", [])]
+                self.assertTrue(any("Vault checkpoint requested for session" in t for t in third_texts))
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

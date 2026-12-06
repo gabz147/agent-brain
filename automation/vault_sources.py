@@ -9,6 +9,24 @@ import re
 from vault_core import VaultError, atomic_json, file_lock, iso_normalize, read_text, sha
 
 AGENT_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$")
+PLACEHOLDER_VALUE = re.compile(
+    r"^(?:\[REDACTED(?::[^\]]+)?\]|<[^>]+>|\$\{[^}]+\}|\{\{[^}]+\}\}|\$[A-Z_][A-Z0-9_]*"
+    r"|(?:your|example|placeholder|replace|insert|changeme|redacted)(?:[-_ ].*)?"
+    r"|password|token|api[-_]key|secret|dummy|\*+|\.+)$", re.I)
+CREDENTIAL_ASSIGNMENT = re.compile(
+    r"\b((?:[A-Z0-9]+_)*(?:API_?KEY|ACCESS_?KEY_?ID|SECRET_?ACCESS_?KEY|ACCESS_?TOKEN|AUTH_?TOKEN"
+    r"|TOKEN|PASSWORD|PASSWD|SECRET|CLIENT_?SECRET|PRIVATE_?KEY))([\"']?\s*[:=]\s*)"
+    r"(\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|[^\s,;\"'`<>]+)", re.I)
+PEM_BLOCK = re.compile(r"-----BEGIN ((?:[A-Z0-9]+ )*" + r"PRIVATE KEY)-----[\s\S]*?(?:-----END \1-----|$)")
+URL_CREDENTIALS = re.compile(r"(\b[a-z][a-z0-9+.-]*://)([^\s/<>\"'`]*:[^\s/<>\"'`]*?)@", re.I)
+BEARER_TOKEN = re.compile(r"\bBearer\s+([A-Za-z0-9._~+/=-]{16,})(?![A-Za-z0-9._~+/=-])", re.I)
+PROVIDER_TOKENS = re.compile(
+    r"(?<![A-Za-z0-9_])(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|sm_[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{35}"
+    r"|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|xapp-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[A-Z0-9]{16})(?![A-Za-z0-9_-])")
+JWT_TOKEN = re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{16,}\b")
+AG_SKIPPED_TYPES = {"SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE", "CHECKPOINT", "ERROR_MESSAGE"}
+AG_INCOMPLETE_STATUS = re.compile(r"PENDING|RUNNING|ACTIVE|GENERATING|CANCEL", re.I)
 
 
 def local_stamp(value):
@@ -21,12 +39,54 @@ def local_stamp(value):
         return None
 
 
+def _is_placeholder(value):
+    return bool(PLACEHOLDER_VALUE.fullmatch(str(value or "").strip()))
+
+
+def _redact_assignment(match):
+    name, sep, raw = match.group(1), match.group(2), match.group(3)
+    quote = raw[0] if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'") else ""
+    inner = raw[1:-1] if quote else raw
+    core_key = bool(re.search(r"(?i)(?:api_?key|access_?token|password|passwd|secret|private_?key)$", name))
+    if (not core_key and len(inner) < 8) or _is_placeholder(inner):
+        return match.group(0)
+    return f"{name}{sep}{quote}[REDACTED]{quote}"
+
+
 def clean_text(value):
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
     # Defense in depth; callers must still avoid putting credentials in notes.
-    text = re.sub(r"(?i)([\"']?(?:api[_-]?key|access[_-]?token|password|secret)[\"']?\s*[:=]\s*)[\"']?[^\s,;\"']+", r"\1[REDACTED]", text)
-    text = re.sub(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,})\b", "[REDACTED]", text)
+    text = re.sub(r"(?is)<private>.*?</private>", "[REDACTED]", text)
+    text = re.sub(r"(?is)<private>.*$", "[REDACTED]", text)
+    text = PEM_BLOCK.sub("[REDACTED:private_key]", text)
+    text = URL_CREDENTIALS.sub(
+        lambda m: m.group(0) if _is_placeholder(m.group(2).split(":", 1)[1]) else f"{m.group(1)}[REDACTED:url_credentials]@",
+        text)
+    text = CREDENTIAL_ASSIGNMENT.sub(_redact_assignment, text)
+    text = BEARER_TOKEN.sub(lambda m: m.group(0) if _is_placeholder(m.group(1)) else "Bearer [REDACTED]", text)
+    text = PROVIDER_TOKENS.sub("[REDACTED]", text)
+    text = JWT_TOKEN.sub("[REDACTED:jwt]", text)
     return text
+
+
+def _extract_antigravity_user(content):
+    if not isinstance(content, str):
+        return blocks(content)
+    req = re.search(r"<USER_REQUEST>\n?([\s\S]*?)\n?</USER_REQUEST>", content)
+    body = req.group(1) if req else content
+    body = re.sub(r"<ADDITIONAL_METADATA>[\s\S]*?</ADDITIONAL_METADATA>", "", body)
+    body = re.sub(r"<USER_SETTINGS_CHANGE>[\s\S]*?</USER_SETTINGS_CHANGE>", "", body)
+    body = re.sub(r"The following is a <SYSTEM_MESSAGE>[^\n]*\n*<SYSTEM_MESSAGE>[\s\S]*?</SYSTEM_MESSAGE>", "", body)
+    body = re.sub(r"<SYSTEM_MESSAGE>[\s\S]*?</SYSTEM_MESSAGE>", "", body)
+    body = re.sub(r"<system-reminder>[\s\S]*?</system-reminder>", "", body)
+    return body.strip()
+
+
+def _extract_antigravity_tool_result(item):
+    raw = item.get("content") if isinstance(item.get("content"), str) else str(item.get("error") or "")
+    raw = re.sub(r"^Created At:[^\n]*\n?", "", raw)
+    raw = re.sub(r"^Completed At:[^\n]*\n?", "", raw)
+    return raw.strip()
 
 
 def blocks(content):
@@ -130,13 +190,19 @@ def stream_units(path, provider, session_id=None, fragment_chars=16000):
                 if kind == "user" and item.get("origin", {}).get("kind") == "human":
                     turn_key = str(item.get("uuid") or item.get("timestamp") or start)
             elif provider == "antigravity":
-                if kind == "USER_INPUT":
+                ag_kind = re.sub(r"^CORTEX_STEP_TYPE_", "", str(kind or ""))
+                ag_src = re.sub(r"^CORTEX_STEP_SOURCE_", "", str(item["source"])) if item.get("source") is not None else None
+                ag_status = str(item.get("status") or "")
+                if not ag_kind or ag_kind in AG_SKIPPED_TYPES or AG_INCOMPLETE_STATUS.search(ag_status):
+                    continue
+                if ag_kind == "USER_INPUT":
+                    if ag_src not in (None, "", "USER_EXPLICIT"):
+                        continue
                     role = "user"
-                    text = item.get("content") if isinstance(item.get("content"), str) else blocks(item.get("content"))
-                    if item.get("source") in (None, "USER_EXPLICIT"):
-                        step = item.get("step_index")
-                        turn_key = str(step if step is not None else (item.get("created_at") or start))
-                elif kind == "PLANNER_RESPONSE":
+                    text = _extract_antigravity_user(item.get("content"))
+                    step = item.get("step_index")
+                    turn_key = str(step if step is not None else (item.get("created_at") or start))
+                elif ag_kind == "PLANNER_RESPONSE":
                     model = item.get("model")
                     if isinstance(model, str) and model.strip() and model.strip().lower() != "auto":
                         actual_model = model.strip()
@@ -147,8 +213,8 @@ def stream_units(path, provider, session_id=None, fragment_chars=16000):
                         parts.append(json.dumps(item["tool_calls"], ensure_ascii=False))
                     # Never retain thinking / hidden reasoning.
                     role, text = "assistant", "\n".join(parts)
-                elif kind == "GENERIC":
-                    role, text = "tool_result", str(item.get("content") or "")
+                elif ag_kind == "GENERIC" or ag_src == "MODEL":
+                    role, text = "tool_result", _extract_antigravity_tool_result(item)
                 else:
                     continue
             else:
