@@ -202,7 +202,7 @@ def snapshot_rows(vault):
             at = newest
         rows.append({"id": entry.name, "path": Path(entry.path), "at": at, "bytes": size, "status": manifest.get("status") or "no-manifest",
                      "notes": [item["path"] for item in manifest.get("files", []) if isinstance(item, dict) and "path" in item]})
-    return sorted(rows, key=lambda row: row["at"])
+    return sorted(rows, key=lambda row: (row["at"], row["id"]))
 
 
 def snapshots(vault, prune=False, keep_days=30, apply=False):
