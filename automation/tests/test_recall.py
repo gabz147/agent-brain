@@ -57,6 +57,15 @@ class RecallTests(Fixture):
         self.assertTrue(miss["missing_note"])
         self.assertIsNone(miss["rank"])
 
+        # Daily session logs mentioning search terms in headings/body do not crowd out live notes, matching find().
+        for day in range(1, 7):
+            sections = dict(SECTIONS, **{"What Got Done": ["Reviewed storage decision details."]})
+            op = core.daily_operation(self.vault, f"2026-09-0{day}", "3:00 PM", "Storage decision follow-up",
+                                      sections, "astra", f"<!-- d-{day} -->")
+            self.vault.commit([op], "astra", f"daily-{day}")
+        after_dailies = recall.recall_eval(self.vault, top_k=5)
+        self.assertEqual((after_dailies["questions"], after_dailies["found"]), (3, 2))
+
     def test_record_creates_then_appends_valid_audit_note(self):
         self.corpus()
         recall.recall_eval(self.vault, record=True)

@@ -155,7 +155,7 @@ def recall_eval(vault, top_k=5, record=False):
     cases = load_eval(info["text"])
     if not cases:
         raise VaultError("Eval note has no | question | [[expected note]] | terms | rows")
-    corpus = [(path.stem, rel, read_text(path)) for path, rel in _live_notes(vault) if rel != EVAL_NOTE]
+    corpus = [(path.stem, rel, read_text(path)) for path, rel in _live_notes(vault) if rel != EVAL_NOTE and not is_daily(path)]
     stems = {stem.lower() for stem, _, _ in corpus}
     results = []
     for case in cases:
