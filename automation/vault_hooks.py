@@ -125,6 +125,19 @@ def pending_agents(rows, current_ms):
     return pending
 
 
+AG_SKIPPED_TYPES = {"SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE", "CHECKPOINT", "ERROR_MESSAGE"}
+AG_INCOMPLETE_STATUS = re.compile(r"PENDING|RUNNING|ACTIVE|GENERATING|CANCEL", re.I)
+AG_FAILED_EXIT = re.compile(r"^Command exited with code (?!0\b)\d+", re.M)
+
+
+def _ag_type(row):
+    return re.sub(r"^CORTEX_STEP_TYPE_", "", str(row.get("type") or ""))
+
+
+def _ag_source(row):
+    return re.sub(r"^CORTEX_STEP_SOURCE_", "", str(row["source"])) if row.get("source") is not None else None
+
+
 def latest_antigravity_turn(path, initial_bytes=256 * 1024):
     """Expand the tail of an Antigravity transcript.jsonl until the latest USER_EXPLICIT USER_INPUT boundary."""
     with Path(path).open("rb") as transcript:
@@ -146,12 +159,16 @@ def latest_antigravity_turn(path, initial_bytes=256 * 1024):
                     row = json.loads(raw)
                 except (ValueError, UnicodeError):
                     continue
-                if row.get("type") not in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC"):
+                kind = _ag_type(row)
+                src = _ag_source(row)
+                if not kind or kind in AG_SKIPPED_TYPES:
+                    continue
+                if kind not in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC") and src != "MODEL":
                     continue
                 row["_end"] = position
                 rows.append(row)
             boundary = next((i for i in range(len(rows) - 1, -1, -1)
-                             if rows[i].get("type") == "USER_INPUT" and rows[i].get("source") in (None, "USER_EXPLICIT")), None)
+                             if _ag_type(rows[i]) == "USER_INPUT" and _ag_source(rows[i]) in (None, "", "USER_EXPLICIT")), None)
             if boundary is not None:
                 return rows[boundary:]
             if start == 0:
@@ -181,34 +198,61 @@ def _is_temp_write(path, cwd=None):
     return bool(re.search(r"(?i)[\\/](?:temp|scratchpad)[\\/]", path))
 
 
+def _ag_result_ok(call, row):
+    status = str(row.get("status") or "")
+    if row.get("error") or "ERROR" in status.upper() or AG_INCOMPLETE_STATUS.search(status):
+        return False
+    if call.get("name") == "run_command" and AG_FAILED_EXIT.search(str(row.get("content") or "")):
+        return False
+    return True
+
+
 def antigravity_signals(rows, cwd=None):
     writes, shells, durable, text_chars, call_count, delegated = [], [], [], 0, 0, False
+    pending, resolved = [], []
+
+    def flush_unpaired():
+        while pending:
+            resolved.append((pending.pop(0), True))
+
     for row in rows[1:]:
-        if row.get("type") != "PLANNER_RESPONSE":
+        kind = _ag_type(row)
+        status = str(row.get("status") or "")
+        if kind == "PLANNER_RESPONSE":
+            flush_unpaired()
+            if "ERROR" in status.upper() or AG_INCOMPLETE_STATUS.search(status):
+                continue
+            content = row.get("content")
+            if isinstance(content, str):
+                text_chars += len(content)
+            for call in row.get("tool_calls") or []:
+                if isinstance(call, dict):
+                    call_count += 1
+                    pending.append(call)
+        elif pending:
+            call = pending.pop(0)
+            resolved.append((call, _ag_result_ok(call, row)))
+    flush_unpaired()
+
+    for call, ok in resolved:
+        if not ok:
             continue
-        content = row.get("content")
-        if isinstance(content, str):
-            text_chars += len(content)
-        for call in row.get("tool_calls") or []:
-            if not isinstance(call, dict):
-                continue
-            call_count += 1
-            name, args = call.get("name"), call.get("args") or {}
-            if not isinstance(args, dict):
-                continue
-            if name in ("write_file", "edit_file"):
-                path = _unquote(args.get("Path") or args.get("path"))
-                if path and not _is_temp_write(path, cwd):
-                    writes.append(path)
-            elif name == "run_command":
-                command = _unquote(args.get("CommandLine") or args.get("command"))
-                pieces = [piece for piece in re.split(r"[;\n]|&&|\|\|", command) if piece.strip()]
-                if pieces and not all(READ_ONLY.match(piece) for piece in pieces):
-                    shells.append(command)
-                if any(durable_command(piece) for piece in pieces):
-                    durable.append(command)
-            elif name in ("invoke_subagent", "run_workflow"):
-                delegated = True
+        name, args = call.get("name"), call.get("args") or {}
+        if not isinstance(args, dict):
+            continue
+        if name in ("write_file", "edit_file"):
+            path = _unquote(args.get("Path") or args.get("path"))
+            if path and not _is_temp_write(path, cwd):
+                writes.append(path)
+        elif name == "run_command":
+            command = _unquote(args.get("CommandLine") or args.get("command"))
+            pieces = [piece for piece in re.split(r"[;\n]|&&|\|\|", command) if piece.strip()]
+            if pieces and not all(READ_ONLY.match(piece) for piece in pieces):
+                shells.append(command)
+            if any(durable_command(piece) for piece in pieces):
+                durable.append(command)
+        elif name in ("invoke_subagent", "run_workflow"):
+            delegated = True
     return {"writes": writes, "mutating_shells": len(shells), "durable": len(durable), "text_chars": text_chars,
             "tool_calls": call_count, "delegated": delegated,
             "substantive": bool(writes or durable or len(shells) >= 3 or (text_chars >= 1500 and (call_count >= 5 or delegated)))}

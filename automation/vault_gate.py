@@ -16,6 +16,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
+import urllib.request
 
 from vault_core import (DEFAULT_AUTOMATION, HERE, SCHEMA, Vault, VaultError, append_jsonl, atomic_json, file_lock,
                         frontmatter, is_daily, iso_normalize, now, read_text, sha, validate)
@@ -29,17 +31,95 @@ MTIME_FALLBACK_SECONDS = 10
 TURNLOG_DAYS = 7
 
 
+def _resolve_workspace_entry(entry):
+    if not isinstance(entry, str) or not entry.strip():
+        return None
+    raw = entry.strip()
+    if raw.lower().startswith("file://"):
+        parsed = urllib.parse.urlparse(raw)
+        path_part = urllib.request.url2pathname(parsed.path or "")
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            return f"//{parsed.netloc}{path_part}"
+        return path_part or None
+    return raw
+
+
+def _workspace_from_payload(payload):
+    paths = payload.get("workspacePaths")
+    if not isinstance(paths, list):
+        return None
+    resolved = [p for p in (_resolve_workspace_entry(item) for item in paths) if p]
+    for candidate in resolved:
+        try:
+            if Path(candidate).is_dir():
+                return str(Path(candidate).resolve())
+        except OSError:
+            continue
+    return resolved[0] if resolved else None
+
+
+def _antigravity_transcript_state(transcript_path, max_lines=32):
+    """'user' when the head has a USER_EXPLICIT USER_INPUT, 'subagent' when steps exist without one, else 'unknown'."""
+    if not transcript_path:
+        return "unknown"
+    parsed_steps = 0
+    try:
+        with Path(transcript_path).open("rb") as handle:
+            for _ in range(max_lines):
+                raw = handle.readline()
+                if not raw:
+                    break
+                if not raw.endswith(b"\n") and len(raw) > 4 * 1024 * 1024:
+                    continue
+                if not raw.strip():
+                    continue
+                try:
+                    step = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    continue
+                if not isinstance(step, dict) or ("type" not in step and "step_index" not in step):
+                    continue
+                parsed_steps += 1
+                kind = re.sub(r"^CORTEX_STEP_TYPE_", "", str(step.get("type") or ""))
+                source = re.sub(r"^CORTEX_STEP_SOURCE_", "", str(step.get("source") or "")) if step.get("source") is not None else None
+                if kind == "USER_INPUT" and source in (None, "", "USER_EXPLICIT"):
+                    return "user"
+    except OSError:
+        return "unknown"
+    return "subagent" if parsed_steps > 0 else "unknown"
+
+
+def _is_antigravity_subagent(payload):
+    """Subagents share workspace hooks under their own conversationId; only the user's conversation recalls or checkpoints."""
+    parent = payload.get("parentConversationId")
+    if isinstance(parent, str) and parent.strip():
+        return True
+    tx_state = _antigravity_transcript_state(payload.get("transcript_path") or payload.get("transcriptPath"))
+    if tx_state == "user":
+        return False
+    if tx_state == "subagent":
+        return True
+    last_input = payload.get("lastUserInput")
+    return isinstance(last_input, str) and not last_input.strip()
+
+
 def _normalize_payload(payload):
     """Map camelCase Antigravity hook payloads onto the canonical snake_case fields without dropping originals."""
     if not isinstance(payload, dict):
         raise TypeError("Hook payload must be a JSON object")
-    if not any(k in payload for k in ("conversationId", "transcriptPath", "modelName", "continuationActive", "toolCall")):
+    ag_keys = ("conversationId", "transcriptPath", "modelName", "continuationActive", "toolCall",
+               "parentConversationId", "workspacePaths", "lastUserInput")
+    if not any(k in payload for k in ag_keys):
         return payload
     data = dict(payload)
     if not data.get("session_id") and data.get("conversationId"):
         data["session_id"] = data["conversationId"]
     if not data.get("transcript_path") and data.get("transcriptPath"):
         data["transcript_path"] = data["transcriptPath"]
+    if not data.get("cwd"):
+        ws = _workspace_from_payload(data)
+        if ws:
+            data["cwd"] = ws
     if not data.get("model") and isinstance(data.get("modelName"), str):
         model = data["modelName"].strip()
         if model and model.lower() != "auto":
@@ -311,6 +391,8 @@ def stop(vault, agent, payload, current_ms=None, directory=DEFAULT_AUTOMATION, t
     payload = _normalize_payload(payload)
     if os.environ.get("VAULT_AUTOMATION") == "1" or payload.get("stop_hook_active"):
         return ""
+    if transcript_adapter == "antigravity-jsonl" and _is_antigravity_subagent(payload):
+        return ""
     reason = payload.get("terminationReason")
     if isinstance(reason, str) and reason and reason != "NO_TOOL_CALL":
         return ""
@@ -440,8 +522,11 @@ def hook(agent, event, payload, adapter, vault=None, config=None):
     payload = _normalize_payload(payload)
     hooks = adapter.get("hooks") or {}
     antigravity = hooks.get("format") == "antigravity-hooks-json"
+    subagent = antigravity and _is_antigravity_subagent(payload)
     transcript_adapter = adapter.get("transcript_adapter")
     if event == "SessionStart":
+        if subagent:
+            return 0, "{}", ""
         brief = session_start(vault, agent, payload, transcript_adapter)
         if antigravity:
             out = json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": brief}}]}) if brief else "{}"
@@ -454,11 +539,15 @@ def hook(agent, event, payload, adapter, vault=None, config=None):
             return 0, out, ""
         return (2, "", refusal) if refusal else (0, "", "")
     if event == "PostToolUse":
+        if subagent:
+            return 0, "{}", ""
         shell_log = bool(((config or {}).get("hooks") or {}).get("shell_log"))
         feedback = post_tool(vault, agent, payload, hooks.get("paths"), shell_log)
         if antigravity:
             return 0, "{}", ""
         return (2, "", feedback) if feedback else (0, "", "")
     if event == "Stop":
+        if subagent:
+            return emit(hooks.get("gate_output", "none"), "")
         return emit(hooks.get("gate_output", "none"), stop(vault, agent, payload, transcript_adapter=transcript_adapter))
     return 0, "", ""
