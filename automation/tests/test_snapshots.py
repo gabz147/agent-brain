@@ -481,5 +481,142 @@ class RecoveryTests(SnapshotFixture):
         self.assertFalse((self.vault.root / "two.md").exists())
 
 
+class RestoreLookupTests(SnapshotFixture):
+    def test_lookup_shows_only_the_requested_before_images_and_no_note_content(self):
+        target = "Project/Some note.md"
+        self.write("a", target, "private.md")
+        self.write("b", target, "private.md")
+        self.write("c", target)
+        self.write("foreign", target)
+        self.change("foreign", root=str(self.base / "Different"))
+        (self.backups / "b" / "1.after").unlink()  # unrelated damage
+        before = self.files()
+        report = self.cli("snapshots", "--note", target)
+        self.assertEqual(report["path"], target)
+        self.assertEqual(report["current_sha256"], self.vault.inspect(target)["sha256"])
+        versions = report["versions"]
+        self.assertEqual([(v["transaction_id"], v["image"]) for v in versions], [("c", "before"), ("b", "before")])
+        self.assertEqual(versions[1]["sha256"], core.sha((self.backups / "b" / "0.before").read_bytes()))
+        self.assertNotIn("private.md", json.dumps(report))
+        self.assertNotIn("updated_by", json.dumps(report))
+        self.assertEqual(before, self.files())
+        self.assertFalse(self.journal.exists())
+
+    def test_lookup_creates_no_state_or_backup_folders_and_never_applies_cleanup(self):
+        result = self.cli("snapshots", "--note", "absent.md")
+        self.assertIsNone(result["current_sha256"])
+        self.assertEqual(result["versions"], [])
+        for extra in (["--prune"], ["--prune", "--apply"], ["--apply"], ["--keep-days", "1"]):
+            self.cli("snapshots", "--note", "absent.md", *extra, status=1)
+        self.assertFalse(self.vault.state.exists())
+        self.assertFalse(self.backups.exists())
+
+    def test_recover_deleted_note_from_its_only_committed_copy(self):
+        self.write("create")
+        path = self.vault.root / "note.md"
+        original = path.read_bytes()
+        path.unlink()
+        result = self.cli("snapshots", "--note", "note.md")
+        self.assertIsNone(result["current_sha256"])
+        version, = result["versions"]
+        self.assertEqual((version["transaction_id"], version["image"], version["sha256"], version["bytes"]),
+                         ("create", "after", core.sha(original), len(original)))
+        self.cli("restore", "create", "note.md", "--expect-missing", status=1)
+        self.assertFalse(path.exists())  # no implicit switch from before to after
+        args = ["restore", "create", "note.md", "--image", "after", "--expect-missing"]
+        restored = self.cli(*args)
+        self.assertEqual(restored["status"], "committed")
+        self.assertEqual(path.read_bytes(), original)
+        self.cli(*args, status=1)
+        self.cli("restore", "create", "note.md", "--image", "after", "--expected-sha256", core.sha(original), status=1)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_missing_target_can_restore_exact_previous_bytes(self):
+        path = self.vault.root / "note.md"
+        prior = ("\ufeff" + HEADER.replace("\n", "\r\n") + "original\r\n").encode("utf-8")
+        path.write_bytes(prior)
+        self.write("edited")
+        path.unlink()
+        images = self.cli("snapshots", "--note", "note.md")["versions"]
+        self.assertEqual([v["image"] for v in images], ["after", "before"])
+        self.cli("restore", "edited", "note.md", "--expect-missing")
+        self.assertEqual(path.read_bytes(), prior)
+
+    def test_missing_recovery_excludes_unfinished_or_damaged_images(self):
+        self.write("broken")
+        self.write("partial")
+        self.change("partial", status="interrupted")
+        (self.backups / "broken" / "0.after").write_bytes(b"incomplete")
+        path = self.vault.root / "note.md"
+        path.unlink()
+        result = self.cli("snapshots", "--note", "note.md")
+        self.assertEqual(result["versions"], [])
+        self.assertEqual(result["unavailable"][0]["transaction_id"], "broken")
+        for txid in ("partial", "broken"):
+            self.cli("restore", txid, "note.md", "--image", "after", "--expect-missing", status=1)
+        self.assertFalse(path.exists())
+
+    def test_missing_recovery_refuses_a_file_created_after_the_final_hash_check(self):
+        self.write("create")
+        path = self.vault.root / "note.md"
+        path.unlink()
+        write = core.atomic_bytes
+
+        def racing_editor(target, data, **kwargs):
+            if target == path:
+                path.write_bytes(b"new work from another editor")
+            return write(target, data, **kwargs)
+
+        with patch.object(core, "atomic_bytes", racing_editor), self.assertRaises(core.Conflict):
+            self.vault.restore("create", "note.md", None, image="after")
+        self.assertEqual(path.read_bytes(), b"new work from another editor")
+        self.assertEqual(list(path.parent.glob("*.tmp")), [])
+
+    def test_recovery_guard_is_required_and_mutually_exclusive(self):
+        self.write("create")
+        args = [sys.executable, str(core.HERE / "vaultctl.py"), "--vault", str(self.vault.root),
+                "--state", str(self.vault.state), "--backups", str(self.backups), "restore", "create", "note.md"]
+        for extra in ([], ["--expect-missing", "--expected-sha256", self.vault.inspect("note.md")["sha256"]]):
+            result = subprocess.run(args + extra, capture_output=True, text=True, encoding="utf-8", timeout=15)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("--expect-missing", result.stderr)
+
+    def test_recovery_of_an_interrupted_missing_restore_cannot_clobber_a_racing_editor(self):
+        self.write("create")
+        path = self.vault.root / "note.md"
+        path.unlink()
+        write = core.atomic_bytes
+
+        def stop(target, data, **kwargs):
+            if target == path:
+                raise KeyboardInterrupt
+            write(target, data, **kwargs)
+
+        with patch.object(core, "atomic_bytes", stop), self.assertRaises(KeyboardInterrupt):
+            self.vault.restore("create", "note.md", None, image="after")
+        pending, = self.vault.unfinished()
+        self.assertFalse(path.exists())
+
+        def create_late(target, data, **kwargs):
+            if target == path:
+                path.write_bytes(b"external edit")
+            write(target, data, **kwargs)
+
+        with patch.object(core, "atomic_bytes", create_late), self.assertRaises(core.Conflict):
+            self.vault.resume(pending["transaction_id"])
+        self.assertEqual(path.read_bytes(), b"external edit")
+
+    def test_missing_recovery_never_replaces_a_note_that_appeared_since_lookup(self):
+        self.write("create")
+        path = self.vault.root / "note.md"
+        path.unlink()
+        self.assertIsNone(self.cli("snapshots", "--note", "note.md")["current_sha256"])
+        path.write_bytes(b"new work")
+        before = self.files()
+        self.cli("restore", "create", "note.md", "--image", "after", "--expect-missing", status=1)
+        self.assertEqual(path.read_bytes(), b"new work")
+        self.assertEqual(self.files(), before)
+
+
 if __name__ == "__main__":
     unittest.main()

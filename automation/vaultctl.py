@@ -396,8 +396,9 @@ def main(argv=None):
     stamp = sub.add_parser("stamp", help="Print the byline a report carries under its title: real local write time and model label")
     stamp.add_argument("--model", required=True, help="Verified runtime model id, not client name")
     snaps = sub.add_parser("snapshots", help="Snapshot inventory; --prune previews what is safe to drop, --apply removes it")
+    snaps.add_argument("--note", metavar="PATH", help="Read-only lookup of verified restore points for one note, newest first")
     snaps.add_argument("--prune", action="store_true")
-    snaps.add_argument("--keep-days", type=int, default=30)
+    snaps.add_argument("--keep-days", type=int, help="Minimum retention in days when pruning (default 30)")
     snaps.add_argument("--apply", action="store_true")
     resume = sub.add_parser("resume", help="Finish a commit that wrote only some of its notes, from its prepared bytes")
     resume.add_argument("transaction")
@@ -440,10 +441,14 @@ def main(argv=None):
     command.add_argument("--day", help="Event day YYYY-MM-DD; default today, or the transcript's day")
     command.add_argument("--time", help="Event time like 3:42 PM or 15:42; default now, or the transcript's last event")
     command.add_argument("--reason", help="Why this checkpoint exists; default from --topic")
-    restore = sub.add_parser("restore")
+    restore = sub.add_parser("restore", help="Restore a verified note version listed by snapshots --note")
     restore.add_argument("snapshot")
     restore.add_argument("path")
-    restore.add_argument("--expected-sha256", required=True)
+    guard_version = restore.add_mutually_exclusive_group(required=True)
+    guard_version.add_argument("--expected-sha256", help="Hash of the current note to restore over")
+    guard_version.add_argument("--expect-missing", action="store_true", help="Recreate an absent note only; never replace a file")
+    restore.add_argument("--image", choices=("before", "after"), default="before",
+                         help="Use the prior bytes (default) or the committed result (after, only with --expect-missing)")
     error = sub.add_parser("report-error")
     error.add_argument("--kind", required=True)
     error.add_argument("--error", required=True)
@@ -471,9 +476,12 @@ def main(argv=None):
     if args.command == "stamp":
         return byline(args.model)
     if args.command == "snapshots":
-        if args.apply and not args.prune:
-            raise VaultError("--apply needs --prune")
-        return snapshots(vault, prune=args.prune, keep_days=args.keep_days, apply=args.apply)
+        if args.note is not None:
+            if args.prune or args.apply or args.keep_days is not None:
+                raise VaultError("--note is read-only and cannot be combined with pruning options")
+            return vault.restore_points(args.note)
+        keep_days = 30 if args.keep_days is None else args.keep_days
+        return snapshots(vault, prune=args.prune, keep_days=keep_days, apply=args.apply)
     if args.command == "resume":
         return vault.resume(args.transaction)
     if args.command == "validate":
@@ -526,7 +534,8 @@ def main(argv=None):
             receipt = attested_checkpoint(vault, args, payload)
         return receipt_summary(receipt) if args.summary else receipt
     if args.command == "restore":
-        return vault.restore(args.snapshot, args.path, args.expected_sha256)
+        expected = None if args.expect_missing else args.expected_sha256
+        return vault.restore(args.snapshot, args.path, expected, image=args.image)
     if args.command == "report-error":
         result = {"at": now().isoformat(), "kind": args.kind, "outcome": "failed", "error": args.error[:800],
                   "model": None, "usage": None, "cost_usd": None}
