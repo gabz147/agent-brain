@@ -5,12 +5,86 @@ background or scheduled model capture: nothing here starts a model call.
 """
 from __future__ import annotations
 
-import datetime as dt
+import contextlib
 import copy
+import datetime as dt
+import json
 import re
 
-from vault_core import VaultError, append_jsonl, daily_operation, is_daily, model_label, now, sha
-from vault_sources import anchor_valid, record_receipt, source_ranges, verified_receipt
+from vault_core import VaultError, append_jsonl, atomic_json, daily_operation, is_daily, model_label, now, read_text, sha
+from vault_sources import anchor_valid, local_stamp, record_receipt, source_ranges, verified_receipt
+
+
+def _boundary_digest(capture_id, stamp, units):
+    # No transcript text in pending state. Bind metadata that can change without rewriting an evidence line.
+    proof = [[u["id"], u["end"], u["fragments"], u["model"], u["day"], u["time"]] for u in units]
+    return sha(json.dumps([capture_id, stamp, proof], separators=(",", ":")).encode())
+
+
+def _pending_path(vault, capture_id):
+    if not re.fullmatch(r"live-[0-9a-f]{64}", capture_id):
+        raise VaultError("Invalid live checkpoint ID")
+    return vault.state / "checkpoint-pending" / (capture_id + ".json")
+
+
+@contextlib.contextmanager
+def prepared_source(vault, capture_id, units):
+    """Keep the original transcript boundary across an interrupted write or missing receipt.
+
+    The caller holds the session lock. Only a source-bound note commit needs this temporary proof;
+    resume finishes the note transaction but does not certify a transcript.
+    """
+    pending = _pending_path(vault, capture_id)
+    manifest = vault.backups / capture_id / "manifest.json"
+    if pending.exists():
+        saved = json.loads(read_text(pending))
+        count = saved.get("count") if isinstance(saved, dict) else None
+        if (type(count) is not int or not 0 < count <= len(units) or not local_stamp(saved.get("at"))
+                or saved.get("digest") != _boundary_digest(capture_id, saved["at"], units[:count])):
+            raise VaultError("Prepared checkpoint source changed; review the original transcript before retrying")
+        units = units[:count]
+        stamp = saved["at"]
+    else:
+        if manifest.exists() and json.loads(read_text(manifest)).get("status") != "abandoned":
+            raise VaultError("Missing prepared transcript boundary; review the daily session before using already_covered")
+        stamp = now().isoformat()
+        atomic_json(pending, {"count": len(units), "at": stamp, "digest": _boundary_digest(capture_id, stamp, units)})
+    try:
+        yield units, stamp
+    except Exception:
+        # A failed validation with no transaction has nothing to recover.
+        if not manifest.exists():
+            pending.unlink(missing_ok=True)
+        raise
+    else:
+        pending.unlink(missing_ok=True)
+
+
+def _outcome(vault, receipt):
+    append_jsonl(vault.state / "outcomes.jsonl", {"id": receipt["id"], "at": now().isoformat(), "kind": "commit",
+                 "outcome": receipt["disposition"], "model": receipt["writer_model"], "units": len(receipt["units"])}, vault.state)
+
+
+def finish_pending_receipt(vault, receipt):
+    """If interrupted after recording coverage, complete the journal once and clear the boundary."""
+    pending = _pending_path(vault, receipt["id"])
+    if not pending.exists():
+        return
+    journal = vault.state / "outcomes.jsonl"
+    recorded = False
+    if journal.exists():
+        with journal.open("rb") as lines:
+            for line in lines:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and row.get("id") == receipt["id"] and row.get("kind") == "commit":
+                    recorded = True
+                    break
+    if not recorded:
+        _outcome(vault, receipt)
+    pending.unlink(missing_ok=True)
 
 
 def validate_proposal(vault, proposal, units, provider=None, signer=None):
@@ -105,7 +179,7 @@ def check_decision_edit(edit):
 
 
 def apply_proposal(vault, proposal, signer, units, provider, session_id, capture_id, transaction_id=None,
-                   tier="transcript", model_source="transcript"):
+                   tier="transcript", model_source="transcript", covered_at=None):
     validate_proposal(vault, proposal, units, provider, signer)
     marker = "<!-- vault-capture:" + capture_id + " -->"
     operations = copy.deepcopy(proposal.get("operations", []))
@@ -144,7 +218,7 @@ def apply_proposal(vault, proposal, signer, units, provider, session_id, capture
             anchors.append({"path": path, "text": block, "sha256": sha(block.encode())})
     else:
         anchors = proposal.get("anchors", [])
-    receipt = {"id": capture_id, "at": now().isoformat(), "provider": provider, "session_id": session_id,
+    receipt = {"id": capture_id, "at": covered_at or now().isoformat(), "provider": provider, "session_id": session_id,
                "tier": tier, "model_source": model_source,
                "disposition": proposal["disposition"], "reason": proposal["reason"], "evidence": proposal["evidence"],
                "units": [u["id"] for u in units], "ranges": source_ranges(units),
@@ -153,6 +227,5 @@ def apply_proposal(vault, proposal, signer, units, provider, session_id, capture
     persisted = verified_receipt(vault, provider, session_id, capture_id)
     if persisted != receipt:
         raise VaultError("Receipt read-back verification failed")
-    append_jsonl(vault.state / "outcomes.jsonl", {"id": capture_id, "at": now().isoformat(), "kind": "commit",
-                 "outcome": proposal["disposition"], "model": signer, "units": len(units)}, vault.state)
+    _outcome(vault, persisted)
     return persisted
