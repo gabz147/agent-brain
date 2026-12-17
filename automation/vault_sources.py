@@ -110,6 +110,10 @@ def blocks(content):
     return "\n".join(output)
 
 
+def _unit_id(provider, start, digest, fragment):
+    return sha(f"{provider}:{start}:{digest}:{fragment}".encode())
+
+
 def stream_units(path, provider, session_id=None, fragment_chars=16000):
     """All main-thread evidence, including tool results, in bounded fragments.
 
@@ -229,7 +233,7 @@ def stream_units(path, provider, session_id=None, fragment_chars=16000):
             fragments = max(1, (len(text) + fragment_chars - 1) // fragment_chars)
             digest = sha(raw)
             for number in range(fragments):
-                yield {"id": sha(f"{provider}:{start}:{digest}:{number}".encode()), "start": start, "end": end,
+                yield {"id": _unit_id(provider, start, digest, number), "start": start, "end": end,
                        "line_sha256": digest, "fragment": number, "fragments": fragments,
                        "day": stamp.date().isoformat(), "time": stamp.strftime("%I:%M %p").lstrip("0"),
                        "model": actual_model, "role": role, "turn_key": turn_key,
@@ -247,22 +251,96 @@ def receipt_path(vault, provider, session_id):
     return vault.state / "coverage" / (source_key(provider, session_id) + ".json")
 
 
-def verified_receipts(vault, provider, session_id):
+def source_ranges(units):
+    return [{key: u[key] for key in ("start", "end", "line_sha256", "fragment", "fragments")} for u in units]
+
+
+def matches_source_prefix(receipt, units):
+    """Allow appended verification output, never reordered, rewritten or missing source evidence."""
+    ids = receipt.get("units")
+    if not isinstance(ids, list) or not ids or len(ids) > len(units):
+        return False
+    covered = units[:len(ids)]
+    return ids == [u["id"] for u in covered] and receipt.get("ranges") == source_ranges(covered)
+
+
+def _valid_proof(receipt):
+    """Check the stored proof's own identity even when a transcript is unavailable."""
+    ids, ranges, evidence = (receipt.get(key) for key in ("units", "ranges", "evidence"))
+    if not all(isinstance(items, list) for items in (ids, ranges, evidence)) or not evidence:
+        return False
+    if not all(isinstance(item, dict) for item in evidence):
+        return False
+    provider = receipt["provider"]
+    if receipt.get("tier") == "attested":
+        return (not ids and not ranges and receipt.get("model_source") == "self-report"
+                and all(e.get("kind") == "attested" and e.get("agent") == provider for e in evidence))
+    # Earlier transcript receipts predate the tier and model_source labels.
+    if (receipt.get("tier", "transcript") != "transcript" or receipt.get("model_source", "transcript") != "transcript"
+            or not ids or len(ids) != len(ranges)):
+        return False
+    previous = None
+    for unit_id, span in zip(ids, ranges):
+        if not isinstance(span, dict) or any(type(span.get(k)) is not int for k in ("start", "end", "fragment", "fragments")):
+            return False
+        digest = span.get("line_sha256")
+        if (not 0 <= span["start"] < span["end"] or not 0 <= span["fragment"] < span["fragments"]
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or _unit_id(provider, span["start"], digest, span["fragment"]) != unit_id):
+            return False
+        if previous and span["start"] < previous["end"]:
+            # Multiple fragments of one line have identical byte spans.
+            if (any(span[key] != previous[key] for key in ("start", "end", "line_sha256", "fragments"))
+                    or span["fragment"] <= previous["fragment"]):
+                return False
+        previous = span
+    known = set(ids)
+    return len(known) == len(ids) and all(isinstance(e.get("unit_id"), str) and e["unit_id"] in known
+                                         and isinstance(e.get("quote"), str) and len(e["quote"].strip()) >= 8
+                                         for e in evidence)
+
+
+def _coverage(vault, provider, session_id):
     path = receipt_path(vault, provider, session_id)
     if not path.exists():
-        return []
+        return {"version": 2, "provider": provider, "session_id": session_id, "receipts": []}
     data = json.loads(read_text(path))
-    valid = []
-    for receipt in data.get("receipts", []):
-        disposition = receipt.get("disposition")
-        if disposition == "trivial":
-            if receipt.get("reason") and receipt.get("evidence"):
-                valid.append(receipt)
-        elif disposition in ("captured", "already_covered"):
-            anchors = receipt.get("anchors", [])
-            if anchors and all(anchor_valid(vault, anchor) for anchor in anchors):
-                valid.append(receipt)
-    return valid
+    if (not isinstance(data, dict) or data.get("provider") != provider or data.get("session_id") != session_id
+            or not isinstance(data.get("receipts"), list)):
+        raise VaultError("Coverage file does not match this session")
+    ids = set()
+    for row in data["receipts"]:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"] or row["id"] in ids:
+            raise VaultError("Invalid or duplicate receipt ID in coverage file")
+        ids.add(row["id"])
+    return data
+
+
+def _valid_receipt(vault, receipt, provider, session_id):
+    if receipt.get("provider") != provider or receipt.get("session_id") != session_id:
+        return False
+    reason = receipt.get("reason")
+    if not isinstance(reason, str) or not reason.strip() or not _valid_proof(receipt):
+        return False
+    anchors = receipt.get("anchors", [])
+    if receipt.get("disposition") == "trivial":
+        return not anchors
+    return (receipt.get("disposition") in ("captured", "already_covered")
+            and isinstance(anchors, list) and bool(anchors) and all(anchor_valid(vault, anchor) for anchor in anchors))
+
+
+def verified_receipts(vault, provider, session_id):
+    return [row for row in _coverage(vault, provider, session_id)["receipts"]
+            if _valid_receipt(vault, row, provider, session_id)]
+
+
+def verified_receipt(vault, provider, session_id, capture_id):
+    """An existing ID that no longer verifies must not be silently reused for a new capture."""
+    rows = _coverage(vault, provider, session_id)["receipts"]
+    receipt = next((r for r in rows if r["id"] == capture_id), None)
+    if receipt is not None and not _valid_receipt(vault, receipt, provider, session_id):
+        raise VaultError("Stored checkpoint no longer verifies; review the receipt and its daily anchors")
+    return receipt
 
 
 def anchor_valid(vault, anchor):
@@ -279,9 +357,15 @@ def anchor_valid(vault, anchor):
 
 
 def record_receipt(vault, provider, session_id, receipt):
+    if not _valid_receipt(vault, receipt, provider, session_id):
+        raise VaultError("Cannot record a receipt without valid source evidence and coverage")
     path = receipt_path(vault, provider, session_id)
     with file_lock(vault.state / "locks" / (source_key(provider, session_id) + ".receipt.lock")):
-        state = json.loads(read_text(path)) if path.exists() else {"version": 2, "provider": provider, "session_id": session_id, "receipts": []}
-        if not any(x.get("id") == receipt["id"] for x in state["receipts"]):
-            state["receipts"].append(receipt)
-            atomic_json(path, state)
+        state = _coverage(vault, provider, session_id)
+        existing = next((r for r in state["receipts"] if r["id"] == receipt["id"]), None)
+        if existing is not None:
+            if existing != receipt:
+                raise VaultError("Checkpoint ID already belongs to a different receipt")
+            return
+        state["receipts"].append(receipt)
+        atomic_json(path, state)

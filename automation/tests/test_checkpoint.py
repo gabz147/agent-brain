@@ -11,7 +11,7 @@ import vault_sources as sources
 from vaultctl import main
 
 
-class CheckpointTests(Fixture):
+class CheckpointFixture(Fixture):
     def setUp(self):
         super().setUp()
         self.base_args = ["--vault", str(self.vault.root), "--state", str(self.vault.state),
@@ -20,6 +20,8 @@ class CheckpointTests(Fixture):
         self.key = sources.source_key("codex", "session-1")
         self.ack = self.vault.state / "live" / (self.key + ".json")
         self.coverage = sources.receipt_path(self.vault, "codex", "session-1")
+        self.outcomes = self.vault.state / "outcomes.jsonl"
+        self.capture = ["--topic", "Release prep", "--done", "Checked the working change."]
 
     def cli(self, args, *, stdin=None):
         result = subprocess.run([sys.executable, str(core.HERE / "vaultctl.py"), *self.base_args, *args],
@@ -28,6 +30,8 @@ class CheckpointTests(Fixture):
         self.assertIn(result.returncode, (0, 1), result.stderr)
         return result.returncode, json.loads(result.stdout)
 
+
+class TrivialCheckpointTests(CheckpointFixture):
     def test_trivial_cli_refuses_unrecorded_work_in_every_input_mode(self):
         transcript = self.transcript()
         with transcript.open("a", encoding="utf-8") as output:
@@ -47,7 +51,7 @@ class CheckpointTests(Fixture):
                 self.assertIn("trivial refused", result["error"])
                 self.assertFalse(self.coverage.exists())
                 self.assertFalse(self.ack.exists())
-                self.assertFalse((self.vault.state / "outcomes.jsonl").exists())
+                self.assertFalse(self.outcomes.exists())
                 self.assertFalse(list(self.vault.root.rglob("2026-*.md")))
 
     def test_attested_trivial_checks_session_log_even_for_json(self):
@@ -126,3 +130,159 @@ class CheckpointTests(Fixture):
         with self.assertRaisesRegex(core.VaultError, "trivial refused"):
             main(args + ["--input", str(path)])
         self.assertEqual(before, (self.coverage.read_bytes(), self.ack.read_bytes()))
+
+
+class ReceiptTests(CheckpointFixture):
+    def test_rewritten_later_unit_is_not_a_retry(self):
+        transcript = self.transcript()
+        args = self.session + ["--transcript", str(transcript)] + self.capture
+        code, first = self.cli(args)
+        self.assertEqual(code, 0)
+        daily = self.vault.path(first["anchors"][0]["path"])
+        tracked = (daily, self.coverage, self.ack, self.outcomes)
+        before = [file.read_bytes() for file in tracked]
+        # Leave the first user record and all checkpoint flags untouched.
+        original = transcript.read_bytes()
+        transcript.write_bytes(original.replace(b"Verified the working change with evidence.", b"Revised outcome."))
+        code, error = self.cli(args)
+        self.assertEqual(code, 1)
+        self.assertIn("changed", error["error"])
+        self.assertEqual([file.read_bytes() for file in tracked], before)
+        transcript.write_bytes(original)
+        self.assertEqual(self.cli(args), (0, first))
+
+    def test_append_only_retry_acknowledges_only_persisted_ranges(self):
+        transcript = self.transcript()
+        args = self.base_args + self.session + ["--transcript", str(transcript)] + self.capture
+        first = main(args)
+        end = transcript.stat().st_size
+        with transcript.open("a", encoding="utf-8") as output:
+            output.write(json.dumps({"type": "response_item", "timestamp": "2026-09-05T21:43:00Z",
+                                     "payload": {"type": "function_call_output", "output": "Verified."}}) + "\n")
+        self.assertEqual(main(args), first)
+        self.assertGreater(transcript.stat().st_size, end)
+        self.assertEqual(json.loads(core.read_text(self.ack))["through"], end)
+        self.assertEqual(json.loads(core.read_text(self.coverage))["receipts"], [first])
+        self.assertEqual(len(core.read_text(self.outcomes).splitlines()), 1)
+
+    def test_retry_refuses_reordered_units_and_mismatched_ranges(self):
+        args = self.base_args + self.session + ["--transcript", str(self.transcript())] + self.capture
+        first = main(args)
+        before = self.coverage.read_bytes()
+        for field in ("ranges", "units"):
+            with self.subTest(field=field):
+                altered = json.loads(before)
+                receipt = altered["receipts"][0]
+                if field == "ranges":
+                    receipt["ranges"][-1]["end"] += 100
+                else:
+                    receipt["units"].reverse()
+                core.atomic_json(self.coverage, altered)
+                old_ack = self.ack.read_bytes()
+                with self.assertRaises(core.VaultError):
+                    main(args)
+                self.assertEqual(self.ack.read_bytes(), old_ack)
+                self.assertEqual(json.loads(core.read_text(self.coverage)), altered)
+        self.coverage.write_bytes(before)
+        self.assertEqual(main(args), first)
+
+    def test_receipt_collision_is_not_success(self):
+        first = main(self.base_args + self.session + ["--transcript", str(self.transcript())] + self.capture)
+        # Re-recording the exact receipt is harmless; an ID alone is not a match.
+        sources.record_receipt(self.vault, "codex", "session-1", first)
+        with self.assertRaises(core.VaultError):
+            sources.record_receipt(self.vault, "codex", "session-1", dict(first, reason="Different outcome"))
+        self.assertEqual(json.loads(core.read_text(self.coverage))["receipts"], [first])
+
+    def test_readback_checks_the_record_not_just_its_id(self):
+        def altered_write(vault, provider, session, receipt):
+            sources.record_receipt(vault, provider, session, dict(receipt, reason="Other outcome"))
+
+        args = self.base_args + self.session + ["--transcript", str(self.transcript())] + self.capture
+        with mock.patch("vault_capture.record_receipt", side_effect=altered_write):
+            with self.assertRaisesRegex(core.VaultError, "read-back"):
+                main(args)
+        self.assertFalse(self.ack.exists())
+        self.assertFalse(self.outcomes.exists())
+
+    def test_attested_retry_cannot_substitute_a_different_writer(self):
+        args = self.base_args + self.session + self.capture
+        first = main(args + ["--model", "model-one"])
+        with self.assertRaisesRegex(core.VaultError, "model"):
+            main(args + ["--model", "model-two"])
+        self.assertEqual(sources.verified_receipts(self.vault, "codex", "session-1"), [first])
+
+    def test_attested_evidence_must_match_before_any_write(self):
+        args = self.base_args + self.session + ["--model", "model-one"]
+        path = self.base / "input.json"
+        for field, value in (("agent", "another"), ("model", "model-two")):
+            with self.subTest(field=field):
+                evidence = {"kind": "attested", "agent": "codex", "model": "model-one", field: value}
+                path.write_text(json.dumps({"evidence": [evidence],
+                                            "days": [{"topic": "Check", "sections": {"What Got Done": ["Checked."]}}]}),
+                                encoding="utf-8")
+                with self.assertRaisesRegex(core.VaultError, field):
+                    main(args + ["--input", str(path)])
+        self.assertFalse(self.coverage.exists())
+        self.assertFalse(self.ack.exists())
+        self.assertFalse(list(self.vault.root.rglob("2026-*.md")))
+
+    def test_live_retry_checks_the_model_in_the_covered_prefix(self):
+        transcript = self.transcript()
+        args = self.base_args + self.session + ["--transcript", str(transcript)] + self.capture
+        first = main(args)
+        original = transcript.read_bytes()
+        # A same-length turn_context edit leaves the user and assistant line hashes unchanged.
+        transcript.write_bytes(original.replace(b"gpt-6-astra", b"gpt-7-astra"))
+        with self.assertRaisesRegex(core.VaultError, "model"):
+            main(args)
+        with transcript.open("wb") as output:
+            output.write(original)
+            for row in ({"type": "turn_context", "payload": {"model": "gpt-7-astra"}},
+                        {"type": "response_item", "payload": {"type": "function_call_output", "output": "Verified."}}):
+                output.write((json.dumps(row) + "\n").encode())
+        self.assertEqual(main(args), first)
+
+    def test_mismatched_session_file_is_never_reused_or_overwritten(self):
+        args = self.base_args + self.session + ["--transcript", str(self.transcript())] + self.capture
+        main(args)
+        state = json.loads(core.read_text(self.coverage))
+        state["session_id"] = "other-session"
+        core.atomic_json(self.coverage, state)
+        before = self.coverage.read_bytes(), self.ack.read_bytes()
+        with self.assertRaisesRegex(core.VaultError, "session"):
+            main(args)
+        self.assertEqual((self.coverage.read_bytes(), self.ack.read_bytes()), before)
+
+    def test_unverifiable_stored_proof_is_not_coverage(self):
+        args = self.base_args + self.session + ["--transcript", str(self.transcript())] + self.capture
+        main(args)
+        original = self.coverage.read_bytes()
+        for label, change in (
+            ("missing ranges", lambda r: r.update(ranges=[])),
+            ("wrong source", lambda r: r.update(provider="claude")),
+            ("bad bound", lambda r: r["ranges"][0].update(end=0)),
+            ("overlap", lambda r: r["ranges"][0].update(end=r["ranges"][1]["end"])),
+            ("wrong hash", lambda r: r["ranges"][0].update(line_sha256="0" * 64)),
+            ("invalid fragment", lambda r: r["ranges"][0].update(fragments=0)),
+            ("unknown evidence", lambda r: r["evidence"][0].update(unit_id="other")),
+            ("attested tier", lambda r: r.update(tier="attested")),
+        ):
+            with self.subTest(label=label):
+                state = json.loads(original)
+                change(state["receipts"][0])
+                core.atomic_json(self.coverage, state)
+                self.assertEqual(sources.verified_receipts(self.vault, "codex", "session-1"), [])
+                with self.assertRaises(core.VaultError):
+                    main(args)
+
+    def test_transcript_receipts_from_before_tiers_still_verify(self):
+        args = self.base_args + self.session + ["--transcript", str(self.transcript())] + self.capture
+        main(args)
+        state = json.loads(core.read_text(self.coverage))
+        older = state["receipts"][0]
+        older.pop("tier")
+        older.pop("model_source")
+        core.atomic_json(self.coverage, state)
+        self.assertEqual(sources.verified_receipts(self.vault, "codex", "session-1"), [older])
+        self.assertEqual(main(args), older)

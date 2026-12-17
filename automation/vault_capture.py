@@ -9,26 +9,32 @@ import datetime as dt
 import copy
 import re
 
-from vault_core import VaultError, append_jsonl, daily_operation, is_daily, now, sha
-from vault_sources import anchor_valid, record_receipt, verified_receipts
+from vault_core import VaultError, append_jsonl, daily_operation, is_daily, model_label, now, sha
+from vault_sources import anchor_valid, record_receipt, source_ranges, verified_receipt
 
 
-def validate_proposal(vault, proposal, units):
+def validate_proposal(vault, proposal, units, provider=None, signer=None):
     disposition = proposal.get("disposition")
     if disposition not in ("captured", "already_covered", "trivial", "blocked"):
         raise VaultError("Unknown disposition")
     if disposition == "blocked":
         raise VaultError("Capture blocked: " + proposal.get("reason", "unspecified"))
-    if not isinstance(proposal.get("reason"), str) or not proposal["reason"].strip() or not proposal.get("evidence"):
+    if (not isinstance(proposal.get("reason"), str) or not proposal["reason"].strip()
+            or not isinstance(proposal.get("evidence"), list) or not proposal["evidence"]):
         raise VaultError("Disposition needs a reason and source evidence")
     attested = not units  # no transcript: the agent attests, and the receipt says so
     source = {u["id"]: u for u in units}
     for evidence in proposal["evidence"]:
+        if not isinstance(evidence, dict):
+            raise VaultError("Source evidence must be an object")
         if attested:
-            if not isinstance(evidence, dict) or evidence.get("kind") != "attested" or not evidence.get("agent"):
-                raise VaultError("An attested checkpoint needs attested evidence naming the agent")
+            if (evidence.get("kind") != "attested" or not evidence.get("agent")
+                    or (provider is not None and evidence["agent"] != provider)):
+                raise VaultError("Attested evidence must name the checkpoint agent")
+            if signer is not None and "model" in evidence and model_label(evidence["model"]) != signer:
+                raise VaultError("Attested evidence must name the checkpoint model")
             continue
-        unit = source.get(evidence.get("unit_id"))
+        unit = source.get(evidence.get("unit_id")) if isinstance(evidence.get("unit_id"), str) else None
         quote = evidence.get("quote")
         if not unit or not isinstance(quote, str) or len(quote.strip()) < 8 or quote not in unit["text"]:
             raise VaultError("Claimed source evidence does not match")
@@ -100,7 +106,7 @@ def check_decision_edit(edit):
 
 def apply_proposal(vault, proposal, signer, units, provider, session_id, capture_id, transaction_id=None,
                    tier="transcript", model_source="transcript"):
-    validate_proposal(vault, proposal, units)
+    validate_proposal(vault, proposal, units, provider, signer)
     marker = "<!-- vault-capture:" + capture_id + " -->"
     operations = copy.deepcopy(proposal.get("operations", []))
     for operation in operations:
@@ -141,11 +147,12 @@ def apply_proposal(vault, proposal, signer, units, provider, session_id, capture
     receipt = {"id": capture_id, "at": now().isoformat(), "provider": provider, "session_id": session_id,
                "tier": tier, "model_source": model_source,
                "disposition": proposal["disposition"], "reason": proposal["reason"], "evidence": proposal["evidence"],
-               "units": [u["id"] for u in units], "ranges": [{k: u[k] for k in ("start", "end", "line_sha256", "fragment", "fragments")} for u in units],
+               "units": [u["id"] for u in units], "ranges": source_ranges(units),
                "anchors": anchors, "writer_model": signer, "transaction_id": (result or {}).get("transaction_id")}
     record_receipt(vault, provider, session_id, receipt)
-    if not any(r["id"] == capture_id for r in verified_receipts(vault, provider, session_id)):
+    persisted = verified_receipt(vault, provider, session_id, capture_id)
+    if persisted != receipt:
         raise VaultError("Receipt read-back verification failed")
     append_jsonl(vault.state / "outcomes.jsonl", {"id": capture_id, "at": now().isoformat(), "kind": "commit",
                  "outcome": proposal["disposition"], "model": signer, "units": len(units)}, vault.state)
-    return receipt
+    return persisted
