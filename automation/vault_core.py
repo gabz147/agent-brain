@@ -506,13 +506,18 @@ def snapshot_manifest(vault, txid):
     return data
 
 
+def _snapshot_text(value):
+    # JSON permits escaped lone surrogates which the UTF-8 writer cannot emit or re-save.
+    return isinstance(value, str) and not re.search(r"[\ud800-\udfff]", value)
+
+
 def _validate_snapshot(data):
     known = {"version", "transaction_id", "root", "time", "signer", "reason", "status", "files", "completed_at", "error"}
     if data.keys() - known:
         raise VaultError("Unknown snapshot manifest fields")
     if (data.get("status") not in ("committed", "prepared", "interrupted", "abandoned")
-            or not isinstance(data.get("signer"), str) or not isinstance(data.get("reason"), str)
-            or not isinstance(data.get("error", ""), str)):
+            or not _snapshot_text(data.get("signer")) or not _snapshot_text(data.get("reason"))
+            or not _snapshot_text(data.get("error", ""))):
         raise VaultError("Unknown snapshot status or identity")
     for field in ("time", "completed_at"):
         if field == "completed_at" and field not in data and data["status"] != "committed":
@@ -533,7 +538,7 @@ def _validate_snapshot(data):
         if not isinstance(item, dict) or set(item) != {"path", "before", "after", "before_sha256", "after_sha256"}:
             raise VaultError("Invalid snapshot file entry")
         note = item["path"]
-        if not isinstance(note, str) or "\0" in note or "\\" in note or note in seen:
+        if not _snapshot_text(note) or "\0" in note or "\\" in note or note in seen:
             raise VaultError("Invalid or duplicate snapshot note path")
         path = Path(note)
         if (path.as_posix() != note or path.anchor or re.match(r"^[A-Za-z]:", note)
