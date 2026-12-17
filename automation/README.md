@@ -61,9 +61,18 @@ Only older, committed transactions for this vault with a recognized manifest, an
 
 After a crash, `brain snapshots` and `brain hygiene` list unfinished transactions. A `prepared` transaction can already have changed some notes. Review conflicting edits first. `brain resume <transaction-id>` verifies the saved files before writing, skips notes already at the intended version, and refuses to overwrite later changes. If hygiene says to review the saved files, preserve that folder and check your independent backup before retrying.
 
-To restore **one** note, use `brain inspect --hash <note>` and then `brain restore <transaction-id> <note> --expected-sha256 <current-hash>`. A valid before-image can still be read if a different payload was damaged. Restore snapshots the current bytes and never deletes a newly created note.
-
 A rejected first attempt can be rebuilt under the same transaction id, signer and reason. The old attempt is preserved in a private `.abandoned-*` folder. These and any `.prepare-*` staging folders left by a hard stop are excluded from cleanup; inspect them manually.
+
+## Restore one note
+
+Start with `brain snapshots --note "Project/Plan.md"`. This read-only lookup lists verified versions newest first with their transaction IDs, image, time, size and hash. It never prints note bodies. A good image remains usable if a different file in that transaction is damaged. Check `unavailable` for damaged images and `brain snapshots` for folders whose manifests could not be verified.
+
+Confirm the note and version before restoring. Replace `TX` with its `transaction_id` and `HASH` with the returned `current_sha256`.
+
+- Existing note: `brain restore TX "Project/Plan.md" --expected-sha256 HASH` saves the current bytes and restores the bytes from **before** the selected change. A later edit blocks the restore.
+- Missing note: `brain restore TX "Project/Plan.md" --expect-missing --image after` recreates the **result** of a committed change. This works even for the note's first creation. Use `--image before` for the prior version, when listed. Neither command replaces a file that reappears.
+
+`--image` defaults to `before`. `after` is only available for missing notes. On POSIX systems, safe recreation requires a filesystem that supports hard links; otherwise the operation fails rather than risk an overwrite.
 
 ## Private runtime files
 
