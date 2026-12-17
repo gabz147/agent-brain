@@ -276,7 +276,7 @@ def session_start(vault, agent, payload, transcript_adapter=None):
             atomic_json(path, state)
         cutoff = time.time() - TURNLOG_DAYS * 86400
         for folder, pattern in (("turnlog", "*.jsonl"), ("gate", "*.json"), ("requested", "*.json"),
-                                ("locks", "*.gate.lock"), ("locks", "*.receipt.lock")):
+                                ("locks", "*.gate.lock"), ("locks", "*.receipt.lock"), ("locks", "*.checkpoint.lock")):
             for old in (vault.state / folder).glob(pattern) if (vault.state / folder).is_dir() else []:
                 try:
                     if old.stat().st_mtime < cutoff and old != path:

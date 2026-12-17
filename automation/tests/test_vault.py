@@ -720,15 +720,14 @@ class CheapCheckpointTests(Fixture):
         self.assertEqual(hooks.stop_gate(payload, self.vault, self.directory, current_ms=later)[0], 2)
 
     def test_after_checkpoint_only_new_durable_work_requests_again(self):
+        import vaultctl
         payload = self.claude_rows(self.shell("c1", "git commit -m x"))
-        live = self.vault.state / "live"
-        live.mkdir(parents=True, exist_ok=True)
-        core.atomic_json(live / (sources.source_key("claude", "session-1") + ".json"),
-                         {"turn_key": "turn-1", "receipt_id": "r1", "through": Path(payload["transcript_path"]).stat().st_size})
-        with patch.object(hooks, "verified_receipts", return_value=[{"id": "r1"}]):
-            self.assertEqual(hooks.stop_gate(payload, self.vault, self.directory)[0], 0)
-            self.claude_rows(self.shell("c2", "git push origin main"), Path(payload["transcript_path"]))
-            self.assertEqual(hooks.stop_gate(payload, self.vault, self.directory)[0], 2)
+        vaultctl.main(["--vault", str(self.vault.root), "--state", str(self.vault.state), "--backups", str(self.vault.backups),
+                       "checkpoint", "--source", "claude", "--session", "session-1", "--transcript", payload["transcript_path"],
+                       "--topic", "Save work", "--done", "Committed the change."])
+        self.assertEqual(hooks.stop_gate(payload, self.vault, self.directory)[0], 0)
+        self.claude_rows(self.shell("c2", "git push origin main"), Path(payload["transcript_path"]))
+        self.assertEqual(hooks.stop_gate(payload, self.vault, self.directory)[0], 2)
 
     def test_trivial_refused_after_durable_work(self):
         import types, vaultctl

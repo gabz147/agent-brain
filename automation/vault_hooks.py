@@ -7,8 +7,8 @@ import json
 from pathlib import Path
 import re
 
-from vault_core import DEFAULT_AUTOMATION, Vault, iso_normalize, read_text
-from vault_sources import source_key, verified_receipts
+from vault_core import DEFAULT_AUTOMATION, Vault, iso_normalize, sha
+from vault_sources import acknowledged_receipt
 
 READ_ONLY = re.compile(r"^\s*(?:ls|dir|pwd|cd|cat|type|head|tail|wc|grep|rg|find|which|where|echo|printf|stat|file|du|df|jq|tree|date|whoami|hostname|git\s+(?:status|log|diff|show|branch|remote|rev-parse|describe)|Get-(?:ChildItem|Content|Item|Location|Command|Process|Date|Service)|Test-Path|Select-String|Measure-Object)\b", re.I)
 # One successful durable command is substantive work on its own.
@@ -51,6 +51,7 @@ def latest_turn(path, initial_bytes=256 * 1024):
                 if row.get("type") not in ("user", "assistant") or row.get("isSidechain"):
                     continue
                 row["_end"] = position  # absolute byte offset, comparable with receipt ranges
+                row["_line_sha256"] = sha(raw)
                 rows.append(row)
             boundary = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].get("type") == "user" and rows[i].get("origin", {}).get("kind") == "human"), None)
             if boundary is not None:
@@ -166,6 +167,7 @@ def latest_antigravity_turn(path, initial_bytes=256 * 1024):
                 if kind not in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC") and src != "MODEL":
                     continue
                 row["_end"] = position
+                row["_line_sha256"] = sha(raw)
                 rows.append(row)
             boundary = next((i for i in range(len(rows) - 1, -1, -1)
                              if _ag_type(rows[i]) == "USER_INPUT" and _ag_source(rows[i]) in (None, "", "USER_EXPLICIT")), None)
@@ -267,11 +269,12 @@ def since_acknowledgment(vault, session_id, rows, provider="claude"):
         turn_key = str(step if step is not None else rows[0].get("created_at"))
     else:
         turn_key = str(rows[0].get("uuid") or rows[0].get("timestamp"))
-    completed = vault.state / "live" / (source_key(provider, session_id) + ".json")
-    if completed.exists():
-        acknowledgment = json.loads(read_text(completed))
-        if acknowledgment.get("turn_key") == turn_key and any(r["id"] == acknowledgment.get("receipt_id") for r in verified_receipts(vault, provider, session_id)):
-            through = acknowledgment.get("through") or 0
+    receipt = acknowledged_receipt(vault, provider, session_id, turn_key)
+    if receipt:
+        # The same number of bytes can describe different work after a transcript rewrite.
+        hashes = {r.get("_end"): r.get("_line_sha256") for r in rows}
+        if all(hashes.get(span["end"]) == span["line_sha256"] for span in receipt["ranges"]):
+            through = receipt["ranges"][-1]["end"]
             return [rows[0]] + [r for r in rows[1:] if r.get("_end", 0) > through], through
     return rows, None
 

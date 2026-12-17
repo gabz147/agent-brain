@@ -343,6 +343,22 @@ def verified_receipt(vault, provider, session_id, capture_id):
     return receipt
 
 
+def acknowledged_receipt(vault, provider, session_id, turn_key):
+    """A live offset is a pointer to a verified transcript receipt, never evidence on its own."""
+    path = vault.state / "live" / (source_key(provider, session_id) + ".json")
+    try:
+        ack = json.loads(read_text(path))
+        if not isinstance(ack, dict) or ack.get("turn_key") != turn_key or type(ack.get("through")) is not int:
+            return None
+        receipt = verified_receipt(vault, provider, session_id, ack.get("receipt_id"))
+    except (OSError, ValueError, VaultError):
+        return None
+    if (receipt and receipt["ranges"] and receipt["ranges"][-1]["end"] == ack["through"]
+            and receipt["disposition"] == ack.get("status")):
+        return receipt
+    return None
+
+
 def anchor_valid(vault, anchor):
     try:
         info = vault.inspect(anchor["path"])
