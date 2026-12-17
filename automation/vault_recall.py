@@ -75,11 +75,25 @@ def _live_notes(vault):
 
 # ---------------------------------------------------------------- recall eval
 
+def _eval_cells(line):
+    """Only a pipe outside a wikilink and not escaped starts a new cell."""
+    line = line.strip()
+    if not line.startswith("|"):
+        return []
+    cells, start = [], 1
+    for match in re.finditer(r"\[\[[^\[\]]+\]\]|\\\||\|", line):
+        if match[0] == "|" and match.start() >= start:
+            cells.append(line[start:match.start()].replace(r"\|", "|").strip())
+            start = match.end()
+    cells.append(line[start:].replace(r"\|", "|").strip())
+    return cells
+
+
 def load_eval(text):
     """Rows of `| question | expected note | search terms |` from the eval note table."""
     cases = []
     for _, line in unfenced_lines(text):
-        cells = [c.strip() for c in line.strip().strip("|").split("|")] if line.lstrip().startswith("|") else []
+        cells = _eval_cells(line)
         if len(cells) < 3 or set(cells[0]) <= set("-: ") or cells[0].lower() == "question":
             continue
         expected = WIKILINK.findall(cells[1])
@@ -93,6 +107,15 @@ def load_eval(text):
 
 def has_heading(text, heading):
     return any(re.fullmatch(r"#{1,6}\s+" + re.escape(heading) + r"\s*", line) for _, line in unfenced_lines(text))
+
+
+def _link_key(target):
+    return target.strip().replace("\\", "/").strip("/").casefold().removesuffix(".md")
+
+
+def _note_matches(rel, target):
+    """A bare name or a path suffix must match whole path components, with or without .md."""
+    return ("/" + _link_key(rel)).endswith("/" + _link_key(target))
 
 
 def score_note(stem, text, terms):
@@ -150,6 +173,7 @@ def find_notes(vault, terms, top=8, daily=False, archive=False, lines=3):
 
 
 def recall_eval(vault, top_k=5, record=False):
+    top_k = max(top_k, 1)
     info = vault.inspect(EVAL_NOTE)
     if info["text"] is None:
         raise VaultError("Missing eval note: " + EVAL_NOTE)
@@ -157,23 +181,22 @@ def recall_eval(vault, top_k=5, record=False):
     if not cases:
         raise VaultError("Eval note has no | question | [[expected note]] | terms | rows")
     corpus = [(path.stem, rel, read_text(path)) for path, rel in _live_notes(vault) if rel != EVAL_NOTE and not is_daily(path)]
-    stems = {stem.lower() for stem, _, _ in corpus}
     results = []
     for case in cases:
         ranked = rank_notes(corpus, case["terms"])
-        order = [stem.lower() for _, _, stem in ranked]
-        target = case["expected"].lower()
-        rank = order.index(target) + 1 if target in order else None
-        note_text = next((text for stem, _, text in corpus if stem.lower() == target), "")
-        missing_heading = bool(case.get("heading")) and not has_heading(note_text, case["heading"])
+        candidates = {rel: text for _, rel, text in corpus if _note_matches(rel, case["expected"])}
+        hits = {rel for rel, text in candidates.items() if not case["heading"] or has_heading(text, case["heading"])}
+        # If the requested heading is absent, still show the note's rank for diagnosis.
+        rank = next((i for i, (_, rel, _) in enumerate(ranked, 1) if rel in (hits or candidates)), None)
+        missing_heading = bool(case["heading"]) and not hits
         results.append({**case, "rank": rank, "found": rank is not None and rank <= top_k and not missing_heading,
-                        "missing_note": target not in stems, "missing_heading": missing_heading,
+                        "missing_note": not candidates, "missing_heading": missing_heading,
                         "top": [stem for _, _, stem in ranked[:top_k]]})
     misses = [r for r in results if not r["found"]]
     report = {"outcome": "needs_review" if misses else "passed", "questions": len(results),
               "found": len(results) - len(misses), "top_k": top_k,
               "recall_at_k": round((len(results) - len(misses)) / len(results), 3),
-              "misses": [{k: r[k] for k in ("question", "expected", "rank", "missing_note", "missing_heading", "top")} for r in misses],
+              "misses": [{k: r[k] for k in ("question", "expected", "heading", "rank", "missing_note", "missing_heading", "top")} for r in misses],
               "method": "The ranking `vaultctl.py find` returns: filename, headings, wikilinks, body over live notes (no index)"}
     if record:
         report["recorded"] = record_eval(vault, report)
@@ -186,9 +209,12 @@ def record_eval(vault, report):
     stamp = format_note_time()
     line = f"- {stamp.split(' at ')[0]}: {report['found']}/{report['questions']} found in top {report['top_k']}"
     if report["misses"]:
-        line += "; misses: " + "; ".join(
-            f"\"{m['question']}\" (expected [[{m['expected']}]], rank {m['rank'] or 'none'}"
-            + (", note missing" if m["missing_note"] else "") + ")" for m in report["misses"])
+        details = []
+        for miss in report["misses"]:
+            target = miss["expected"] + ("#" + miss["heading"] if miss.get("heading") else "")
+            issue = ", note missing" if miss["missing_note"] else ", heading missing" if miss["missing_heading"] else ""
+            details.append(f"\"{miss['question']}\" (expected [[{target}]], rank {miss['rank'] or 'none'}{issue})")
+        line += "; misses: " + "; ".join(details)
     line += " `(automation)`"
     text = info["text"]
     if text is None:
