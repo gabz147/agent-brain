@@ -1,6 +1,7 @@
 """Only disposable vaults: exercise the same manifests and CLI as a real writer."""
 import contextlib
 import datetime as dt
+import errno
 import json
 import os
 from pathlib import Path
@@ -214,6 +215,21 @@ class PruneTests(SnapshotFixture):
         self.assertEqual(report["removable"], 0)
         self.assertEqual(len(report["unverified"]), 5)
 
+    def test_invalid_escaped_unicode_never_qualifies_as_a_backup(self):
+        for field in ("signer", "reason", "error"):
+            self.write(field)
+            self.change(field, **{field: "damaged \ud800 metadata"})
+        self.write("path")
+        item = self.change("path")["files"][0]
+        self.change("path", files=[dict(item, path="damaged\udc80.md")])
+        self.write("z")
+        self.change("z", reason="valid non-BMP \U0001f331")
+        before = self.files()
+        report = self.cli("snapshots", "--prune", "--apply")
+        self.assertEqual({row["id"] for row in report["unverified"]}, {"signer", "reason", "error", "path"})
+        self.assertEqual(report["removed"], 0)
+        self.assertEqual(self.files(), before)
+
     def test_a_keeper_damaged_after_inventory_cannot_displace_the_last_good_copy(self):
         old = self.write("a", "one.md")
         latest = self.write("b", "one.md")
@@ -287,12 +303,17 @@ class PruneTests(SnapshotFixture):
                          ("needs_review", 1, "OSError"))
         self.assertFalse((self.backups / "a").exists())
 
-    @unittest.skipUnless(os.name == "posix", "POSIX permits non-UTF-8 filename bytes")
+    @unittest.skipUnless(os.name == "posix", "Requires byte-oriented filename support")
     def test_unknown_filename_bytes_cannot_break_the_cleanup_receipt(self):
         self.write("a")
         self.write("b")
         unknown = os.fsencode(self.backups) + b"/legacy-\xff"
-        os.mkdir(unknown)
+        try:
+            os.mkdir(unknown)
+        except OSError as exc:
+            if exc.errno != errno.EILSEQ:
+                raise
+            self.skipTest("Filesystem requires well-formed Unicode filenames")
         report = self.cli("snapshots", "--prune", "--apply")
         self.assertEqual((report["removed"], report["remaining"]), (1, 2))
         self.assertTrue(os.path.isdir(unknown))
@@ -527,6 +548,15 @@ class RecoveryTests(SnapshotFixture):
         with self.assertRaises(core.VaultError):
             self.vault.resume("crash")
         self.assertFalse((self.vault.root / "one.md").exists())
+
+    def test_resume_refuses_unencodable_manifest_before_writing_notes(self):
+        self.prepare_crash("one.md")
+        self.change("crash", reason="broken \ud800 metadata")
+        with self.assertRaises(core.VaultError):
+            self.vault.resume("crash")
+        self.assertIn("problem", self.vault.unfinished()[0])
+        self.assertFalse((self.vault.root / "one.md").exists())
+        self.assertFalse((self.vault.root / "two.md").exists())
 
     def test_resume_will_not_follow_a_redirected_target(self):
         self.prepare_crash("one.md")
