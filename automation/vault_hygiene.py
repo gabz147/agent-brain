@@ -1,15 +1,16 @@
 """Deterministic vault hygiene. No model invocation and no automatic archiving."""
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 
 from vault_core import (DEFAULT_VAULT, HERE, SCHEMA, VaultError, append_jsonl, atomic_json, file_lock,
-                        MONTHS, format_note_time, frontmatter, is_daily, now, parse_note_time, read_text, sha, validate)
+                        MONTHS, format_note_time, frontmatter, is_daily, now, parse_note_time, read_text, sha,
+                        snapshot_manifest, validate, verify_snapshot)
 
 FOLDER_PROJECTS = SCHEMA["folder_projects"]
 PRIORITY_LINE = 300  # characters an Active Priorities item may take, without its bullet
@@ -176,68 +177,110 @@ def idle_hooks(vault, home):
     return idle
 
 
+def _snapshot_row(vault, directory):
+    row = {"id": directory.name, "path": directory, "at": None, "status": "unverified", "notes": [], "bytes": 0}
+    try:
+        manifest = snapshot_manifest(vault, directory.name)
+        created = parse_note_time(manifest["time"])
+        completed = parse_note_time(manifest.get("completed_at", manifest["time"]))
+        if completed < created or completed > now():
+            raise VaultError("Inconsistent or future snapshot timestamp")
+        row.update(at=created.timestamp(), date=created.astimezone().date().isoformat(), status=manifest["status"])
+        sizes = verify_snapshot(directory, manifest)
+        row.update(notes=[f["path"] for f in manifest["files"]], bytes=sum(sizes.values()),
+                   manifest=manifest, sizes=sizes)
+    except (OSError, VaultError, OverflowError, ValueError) as exc:
+        row["issue"] = str(exc) if isinstance(exc, VaultError) else type(exc).__name__
+    return row
+
+
+def _snapshot_dirs(vault):
+    try:
+        entries = os.scandir(vault.backups)
+    except FileNotFoundError:
+        return []
+    with entries:
+        return [Path(e.path) for e in entries if e.is_symlink() or e.is_dir(follow_symlinks=False)]
+
+
 def snapshot_rows(vault):
-    """One row per transaction folder: id, time, status, the notes it touched and its size on disk."""
-    rows = []
-    if not vault.backups.is_dir():
-        return rows
-    for entry in os.scandir(vault.backups):
-        if not entry.is_dir() or not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", entry.name):
-            continue
-        size, newest = 0, 0.0
-        for item in os.scandir(entry.path):
-            try:
-                stat = item.stat()
-            except OSError:
-                continue
-            size += stat.st_size
-            newest = max(newest, stat.st_mtime)
-        try:
-            manifest = json.loads(read_text(Path(entry.path) / "manifest.json"))
-        except (OSError, ValueError):
-            manifest = {}
-        try:
-            at = dt.datetime.fromisoformat(manifest["time"]).timestamp()
-        except (KeyError, TypeError, ValueError):
-            at = newest
-        rows.append({"id": entry.name, "path": Path(entry.path), "at": at, "bytes": size, "status": manifest.get("status") or "no-manifest",
-                     "notes": [item["path"] for item in manifest.get("files", []) if isinstance(item, dict) and "path" in item]})
-    return sorted(rows, key=lambda row: (row["at"], row["id"]))
+    """Inventory also retains unverified entries; no mtime fallback can make those removable."""
+    rows = [_snapshot_row(vault, directory) for directory in _snapshot_dirs(vault)]
+    return sorted(rows, key=lambda r: (r["at"] is None, r["at"], r["id"]))
+
+
+def _prune_plan(rows, cutoff):
+    # A damaged or foreign copy cannot protect a note. Its last good local copy must survive.
+    committed = [r for r in rows if r["status"] == "committed" and "issue" not in r]
+    newest, restore = {}, {}
+    for row in committed:
+        for item in row["manifest"]["files"]:
+            newest[item["path"]] = row["id"]
+            # A deletion and recreation has no before image; keep the last restore point too.
+            if item["before_sha256"] is not None:
+                restore[item["path"]] = row["id"]
+    protected = set(newest.values())
+    extra = set(restore.values()) - protected
+    retained = protected | extra
+    removable = [r for r in committed if r["at"] < cutoff and r["id"] not in retained]
+    return removable, len(protected), len(extra)
 
 
 def snapshots(vault, prune=False, keep_days=30, apply=False):
-    """Snapshot inventory, and with prune the transactions safe to drop.
-
-    Kept whatever their age: unfinished transactions, and for every note the newest transaction that
-    touched it, so each note always has one recovery point. Notes themselves are never touched."""
-    rows = snapshot_rows(vault)
-    report = {"outcome": "report", "transactions": len(rows), "megabytes": round(sum(r["bytes"] for r in rows) / 1e6, 1),
-              "oldest": dt.datetime.fromtimestamp(rows[0]["at"]).date().isoformat() if rows else None,
-              "unfinished": [r["id"] for r in rows if r["status"] in ("interrupted", "prepared")]}
-    if not prune:
-        return report
-    if keep_days < 1:
+    """Preview is read-only. Apply must inventory and plan under the same lock as the writer."""
+    if apply and not prune:
+        raise VaultError("--apply needs --prune")
+    if prune and keep_days < 1:
         raise VaultError("--keep-days must be at least 1")
-    cutoff = now().timestamp() - keep_days * 86400
-    newest_for_note = {}
-    for row in rows:
-        if row["status"] == "committed":
-            for note in row["notes"]:
-                newest_for_note[note] = row["id"]
-    protected = set(newest_for_note.values())
-    removable = [r for r in rows if r["at"] < cutoff and r["id"] not in protected and r["status"] not in ("interrupted", "prepared")]
-    report.update(outcome="pruned" if apply else "preview", keep_days=keep_days, removable=len(removable),
-                  removable_megabytes=round(sum(r["bytes"] for r in removable) / 1e6, 1),
-                  kept_as_newest_for_a_note=len(protected))
-    if apply:
-        with file_lock(vault.state / "locks" / "commits.lock"):
-            for row in removable:
-                if row["path"].parent == vault.backups:
-                    shutil.rmtree(row["path"], ignore_errors=True)
-        report["remaining"] = len(snapshot_rows(vault))
-        append_jsonl(vault.state / "outcomes.jsonl", {"at": now().isoformat(), "kind": "snapshots", "outcome": "pruned",
-                     "removed": len(removable), "megabytes": report["removable_megabytes"], "keep_days": keep_days}, vault.state)
-    return report
+    lock = file_lock(vault.state / "locks" / "commits.lock") if apply else contextlib.nullcontext()
+    with lock:
+        rows = snapshot_rows(vault)
+        report = {"outcome": "report", "transactions": len(rows), "megabytes": round(sum(r["bytes"] for r in rows) / 1e6, 1),
+                  "oldest": next((r["date"] for r in rows if "date" in r), None),
+                  "unfinished": [r["id"] for r in rows if r["status"] in ("interrupted", "prepared")],
+                  "abandoned": [r["id"] for r in rows if r["status"] == "abandoned"],
+                  "unverified": [{"id": r["id"], "reason": r["issue"]} for r in rows if "issue" in r]}
+        if not prune:
+            return report
+        removable, newest, extra = _prune_plan(rows, now().timestamp() - keep_days * 86400)
+        report.update(outcome="preview", keep_days=keep_days, removable=len(removable),
+                      removable_megabytes=round(sum(r["bytes"] for r in removable) / 1e6, 1),
+                      kept_as_newest_for_a_note=newest, kept_as_last_restore=extra)
+        if apply:
+            _apply_prune(vault, removable, report)
+        return report
+
+
+def _apply_prune(vault, removable, report):
+    removed = removed_bytes = 0
+    failed = []
+    for row in removable:
+        directory = row["path"]
+        try:
+            if _snapshot_row(vault, directory) != row:
+                raise VaultError("Snapshot changed during pruning")
+            # Never recursively remove a transaction: a new, unrelated file must survive.
+            for name, size in row["sizes"].items():
+                (directory / name).unlink()
+                removed_bytes += size
+            directory.rmdir()
+            removed += 1
+        except (OSError, VaultError) as exc:
+            failed.append({"id": row["id"], "reason": str(exc) if isinstance(exc, VaultError) else type(exc).__name__})
+    try:
+        remaining = len(_snapshot_dirs(vault))
+    except OSError as exc:
+        remaining = None
+        report["inventory_error"] = type(exc).__name__
+    report.update(outcome="needs_review" if failed or remaining is None else "pruned", removed=removed,
+                  removed_bytes=removed_bytes, removed_megabytes=round(removed_bytes / 1e6, 1),
+                  failed=failed, remaining=remaining)
+    try:
+        append_jsonl(vault.state / "outcomes.jsonl", {"at": now().isoformat(), "kind": "snapshots",
+                     "outcome": report["outcome"], "removed": removed, "removed_bytes": removed_bytes,
+                     "megabytes": report["removed_megabytes"], "failed": len(failed), "keep_days": report["keep_days"]}, vault.state)
+    except (OSError, VaultError) as exc:
+        report.update(outcome="needs_review", log_error=type(exc).__name__)
 
 
 def daily_structure(text, path=None):

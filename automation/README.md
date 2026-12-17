@@ -49,6 +49,14 @@ Capture is live only. The agent writes each checkpoint in its own session throug
 
 Upgrading from a release with the drain: the installer removes the retired SessionEnd hook entry. Remove an existing `VaultQueueDrain` task yourself (`Unregister-ScheduledTask -TaskName VaultQueueDrain`); left in place it can no longer start a model and only logs an error. Leftover queue/spool files can be deleted.
 
+## Snapshot retention
+
+`brain snapshots` inventories local backups. Preview with `brain snapshots --prune --keep-days 30`; add `--apply` only after review. Apply checks again under the writer lock, so its plan can differ from the preview. Use the same private state directory for all writers.
+
+Only older, committed transactions for this vault with a recognized manifest, an exact file list and matching hashes qualify. Each note keeps its newest verified transaction and its latest restorable before-image, even after deletion and recreation. Multi-note transactions stay together. Unfinished and abandoned attempts stay put. Review `unverified` separately: an unknown, linked, damaged or foreign folder is neither a deletion candidate nor evidence that another backup is disposable. Size totals exclude unverified data.
+
+`removable` is a plan. On apply, `removed` counts whole folders removed, `removed_bytes` counts successful file removals (including partial cleanup), and `remaining` is the final inventory count. A cleanup or logging failure returns `needs_review` (CLI exit 2). Inspect `failed` before retrying; a partial folder will be retained as unverified. A local snapshot is not a substitute for a separate backup.
+
 ## Private runtime files
 
 Keep `state-v2/`, any legacy queue/spool files and journals, logs, toggles, lock files, and snapshots out of public source control. The repository ignores the default in-checkout state locations. Custom directories must also be private.
