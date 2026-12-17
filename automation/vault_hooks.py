@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 
 from vault_core import DEFAULT_AUTOMATION, Vault, iso_normalize, sha
-from vault_sources import acknowledged_receipt
+from vault_sources import acknowledged_receipt, blocks
 
 READ_ONLY = re.compile(r"^\s*(?:ls|dir|pwd|cd|cat|type|head|tail|wc|grep|rg|find|which|where|echo|printf|stat|file|du|df|jq|tree|date|whoami|hostname|git\s+(?:status|log|diff|show|branch|remote|rev-parse|describe)|Get-(?:ChildItem|Content|Item|Location|Command|Process|Date|Service)|Test-Path|Select-String|Measure-Object)\b", re.I)
 # One successful durable command is substantive work on its own.
@@ -281,10 +281,22 @@ def since_acknowledgment(vault, session_id, rows, provider="claude"):
         turn_key = str(rows[0].get("uuid") or rows[0].get("timestamp"))
     receipt = acknowledged_receipt(vault, provider, session_id, turn_key)
     if receipt:
-        # The same number of bytes can describe different work after a transcript rewrite.
-        hashes = {r.get("_end"): r.get("_line_sha256") for r in rows}
-        if all(hashes.get(span["end"]) == span["line_sha256"] for span in receipt["ranges"]):
-            through = receipt["ranges"][-1]["end"]
+        # Rewriting an ignored gap can introduce new work without moving any saved byte offset.
+        saved = {span["end"]: span["line_sha256"] for span in receipt["ranges"]}
+        through = receipt["ranges"][-1]["end"]
+        for row in rows:
+            end = row.get("_end", 0)
+            if end > through:
+                continue
+            if end in saved:
+                if saved.pop(end) != row.get("_line_sha256"):
+                    return rows, None
+            elif provider == "claude" and blocks(row.get("message", {}).get("content")).strip():
+                return rows, None
+            elif (provider == "antigravity" and _ag_type(row) == "PLANNER_RESPONSE" and row.get("tool_calls")
+                  and not AG_INCOMPLETE_STATUS.search(str(row.get("status")))):
+                return rows, None
+        if not saved:
             return [rows[0]] + [r for r in rows[1:] if r.get("_end", 0) > through], through
     return rows, None
 
