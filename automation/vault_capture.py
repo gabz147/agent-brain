@@ -19,7 +19,7 @@ def validate_proposal(vault, proposal, units):
         raise VaultError("Unknown disposition")
     if disposition == "blocked":
         raise VaultError("Capture blocked: " + proposal.get("reason", "unspecified"))
-    if not proposal.get("reason") or not proposal.get("evidence"):
+    if not isinstance(proposal.get("reason"), str) or not proposal["reason"].strip() or not proposal.get("evidence"):
         raise VaultError("Disposition needs a reason and source evidence")
     attested = not units  # no transcript: the agent attests, and the receipt says so
     source = {u["id"]: u for u in units}
@@ -34,6 +34,8 @@ def validate_proposal(vault, proposal, units):
             raise VaultError("Claimed source evidence does not match")
     if disposition != "captured" and (proposal.get("days") or proposal.get("operations")):
         raise VaultError("Non-capture disposition cannot perform writes")
+    if disposition == "trivial" and proposal.get("anchors"):
+        raise VaultError("A trivial checkpoint cannot claim daily anchors")
     if disposition == "already_covered":
         if not proposal.get("anchors"):
             raise VaultError("Already-covered requires daily-section anchors")

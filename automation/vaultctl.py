@@ -132,10 +132,11 @@ def default_evidence(units):
     return [{"unit_id": unit["id"], "quote": unit["text"][:120]}]
 
 
-def _codex_transcript_evidence(vault, args):
+def _codex_transcript_evidence(vault, args, units=None):
     """Writes and durable commands in the latest Codex turn since its last verified checkpoint."""
     from vault_hooks import durable_command
-    units = list(stream_units(args.transcript, "codex", args.session))
+    if units is None:
+        units = list(stream_units(args.transcript, "codex", args.session))
     if not units:
         return {"writes": [], "durable": 0}
     last_turn = next((u["turn_key"] for u in reversed(units) if u.get("turn_key")), None)
@@ -203,7 +204,7 @@ def _turnlog_evidence(vault, args):
     return {"writes": writes, "durable": durable}
 
 
-def refuse_trivial(vault, args):
+def refuse_trivial(vault, args, units=None):
     """A trivial disposition must not hide durable work done since this turn's last checkpoint."""
     from vault_hooks import antigravity_signals, latest_antigravity_turn, latest_turn, signals, since_acknowledgment
     evidence = {"writes": [], "durable": 0}
@@ -214,7 +215,7 @@ def refuse_trivial(vault, args):
         rows, _ = since_acknowledgment(vault, args.session, latest_antigravity_turn(args.transcript), provider="antigravity")
         evidence = antigravity_signals(rows) if rows else evidence
     elif args.transcript and args.source == "codex":
-        evidence = _codex_transcript_evidence(vault, args)
+        evidence = _codex_transcript_evidence(vault, args, units)
     if not evidence["writes"] and not evidence["durable"]:
         evidence = _turnlog_evidence(vault, args)
     if evidence["writes"] or evidence["durable"]:
@@ -222,8 +223,19 @@ def refuse_trivial(vault, args):
                          f"{evidence['durable']} durable commands since its last checkpoint; record them as a captured session")
 
 
+def check_trivial(vault, args, payload, units=None):
+    """Check all input modes before reusing or creating a receipt, including on retries."""
+    if payload.get("disposition") != "trivial":
+        return
+    reason = payload.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        raise VaultError("--trivial needs a reason")
+    refuse_trivial(vault, args, units)
+
+
 def checkpoint(vault, args, payload):
     units = live_units(args)
+    check_trivial(vault, args, payload, units)
     signer = model_label(next((u["model"] for u in reversed(units) if u.get("model")), None))
     # Verification tool output grows the transcript between retries. Bind the
     # same prepared checkpoint to its human turn and payload, not that tail.
@@ -302,6 +314,7 @@ def attested_checkpoint(vault, args, payload):
     # A retry of the same flags must find the same receipt, so the id binds the
     # agent's content and day, never the clock time or a generated session.
     session = args.session or "day-" + (payload["days"][0]["day"] if payload.get("days") else today)
+    check_trivial(vault, argparse.Namespace(source=agent, session=session, transcript=None), payload)
     prepared = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     capture_id = "attested-" + sha((source_key(agent, session) + ":" + prepared).encode())
     for entry in payload.get("days", []):
@@ -510,14 +523,15 @@ def main(argv=None):
     if args.command == "checkpoint":
         flagged = args.topic is not None or any(getattr(args, flag) for flag, _ in SUMMARY_FLAGS)
         if args.trivial is not None:
-            if not args.trivial.strip():
-                raise VaultError("--trivial needs a reason")
-            refuse_trivial(vault, args)
+            if args.input is not None or flagged or any(value is not None for value in (args.open, args.day, args.time, args.reason)):
+                raise VaultError("Use --trivial instead of --input or the summary flags, not both")
             payload = {"disposition": "trivial", "reason": args.trivial.strip()}
         elif flagged:
             payload = flags_payload(args)
         else:
             payload = load_input(args.input)
+        if not isinstance(payload, dict):
+            raise VaultError("Checkpoint input must be a JSON object")
         if args.transcript:
             if not args.source or not args.session:
                 raise VaultError("--transcript needs --source claude|codex|antigravity and --session")
