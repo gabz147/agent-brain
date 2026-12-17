@@ -142,6 +142,48 @@ class TrivialCheckpointTests(CheckpointFixture):
         self.assertEqual(before, (self.coverage.read_bytes(), self.ack.read_bytes()))
 
 
+class ProposalTests(CheckpointFixture):
+    def test_json_cannot_silently_discard_summary_modifiers(self):
+        args = self.base_args + self.session + ["--model", "gpt-6", "--input", "checkpoint.json"]
+        for flag in ("--day", "--time", "--reason", "--open"):
+            with self.subTest(flag=flag), self.assertRaisesRegex(core.VaultError, "not both"):
+                main(args + [flag, "ignored"])
+
+    def test_bad_input_never_creates_a_daily_or_a_receipt(self):
+        day = {"topic": "Release", "sections": {"What Got Done": ["Checked the build."]}}
+        source = self.base / "checkpoint.json"
+        for change, message in (
+            ({"days": "today"}, "days"), ({"days": [None]}, "days"),
+            ({"days": [dict(day, day="20260905")]}, "YYYY-MM-DD"),
+            ({"days": [dict(day, day="2026-02-30")]}, "YYYY-MM-DD"),
+            ({"days": [dict(day, time=12)]}, "time"),
+            ({"days": [dict(day, topic=None)]}, "topic"),
+            ({"days": [dict(day, open_next="One line\nNext line")]}, "open_next"),
+            ({"days": [dict(day, sections={"What Got Done": "Not one bullet per character"})]}, "array"),
+            ({"days": [dict(day, sections={"What Got Done": ["   "]})]}, "outcome"),
+            ({"operations": [{"path": "Release.md", "content": HEADER, "append": "ignored"}]}, "content"),
+            ({"operations": [{"path": "Release.md", "edits": [None]}]}, "edits"),
+            ({"anchors": {}}, "anchors"), ({"evidence": {}}, "evidence"),
+        ):
+            source.write_text(json.dumps({"days": [day], **change}), encoding="utf-8")
+            with self.subTest(change=change), self.assertRaisesRegex(core.VaultError, message):
+                main(self.base_args + self.session + ["--model", "gpt-6", "--input", str(source)])
+        self.assertFalse(self.coverage.exists())
+        self.assertFalse(self.outcomes.exists())
+        self.assertFalse(self.ack.exists())
+        self.assertFalse((self.vault.root / "Release.md").exists())
+        self.assertFalse(list(self.vault.root.rglob("2026-*.md")))
+
+    def test_transcript_and_attested_inputs_reject_scalar_bullets_before_writing(self):
+        body = json.dumps({"days": [{"topic": "Release", "sections": {"What Got Done": "One item"}}]})
+        for flags in (["--transcript", str(self.transcript())], ["--model", "gpt-6"]):
+            code, result = self.cli(self.session + flags, stdin=body)
+            self.assertEqual(code, 1)
+            self.assertIn("array", result["error"])
+        self.assertFalse(self.coverage.exists())
+        self.assertFalse(list(self.vault.root.rglob("2026-*.md")))
+
+
 class ReceiptTests(CheckpointFixture):
     def test_parallel_cli_retries_share_one_outcome(self):
         args = self.session + ["--transcript", str(self.transcript())] + self.capture

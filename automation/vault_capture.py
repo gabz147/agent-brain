@@ -89,12 +89,52 @@ def finish_pending_receipt(vault, receipt):
     pending.unlink(missing_ok=True)
 
 
+def validate_checkpoint_input(payload):
+    """Check JSON shapes before defaults, identity calculation or any note transaction."""
+    if not isinstance(payload, dict):
+        raise VaultError("Checkpoint input must be a JSON object")
+    for field in ("days", "evidence", "anchors", "operations"):
+        entries = payload.get(field, [])
+        if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
+            raise VaultError(f"Checkpoint {field} must be an array of objects")
+    for day in payload.get("days", []):
+        if "day" in day and (not isinstance(day["day"], str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day["day"])):
+            raise VaultError("Checkpoint day must be YYYY-MM-DD")
+        for field in ("topic", "time", "open_next"):
+            if field != "topic" and field not in day:
+                continue
+            value = day.get(field)
+            if not isinstance(value, str) or not value.strip() or value.splitlines() != [value]:
+                raise VaultError(f"Invalid session {field}: use a single nonblank line")
+        sections = day.get("sections")
+        if not isinstance(sections, dict):
+            raise VaultError("Daily sections must be an object")
+        for entries in sections.values():
+            if not isinstance(entries, list) or any(not isinstance(item, str) or item.splitlines() != [item] for item in entries):
+                raise VaultError("Each daily section must be an array of single-line bullets")
+        if not any(item.strip() for item in sections.get("What Got Done", [])):
+            raise VaultError("Capture needs an outcome")
+    for op in payload.get("operations", []):
+        if not isinstance(op.get("path"), str) or not op["path"].strip():
+            raise VaultError("Each checkpoint operation needs a note path")
+        if "content" in op and ("append" in op or "edits" in op):
+            raise VaultError("Use content or edits/append in an operation, not both")
+        if any(key in op and not isinstance(op[key], str) for key in ("content", "append")):
+            raise VaultError("Operation content and append must be strings")
+        edits = op.get("edits", [])
+        if not isinstance(edits, list) or any(not isinstance(edit, dict) or not isinstance(edit.get("old"), str)
+                                              or not isinstance(edit.get("new"), str) for edit in edits):
+            raise VaultError("Operation edits must be an array of objects with old and new strings")
+
+
 def validate_proposal(vault, proposal, units, provider=None, signer=None):
+    # Also protect direct apply_proposal callers that do not pass through the CLI.
+    validate_checkpoint_input(proposal)
     disposition = proposal.get("disposition")
     if disposition not in ("captured", "already_covered", "trivial", "blocked"):
         raise VaultError("Unknown disposition")
     if disposition == "blocked":
-        raise VaultError("Capture blocked: " + proposal.get("reason", "unspecified"))
+        raise VaultError("Capture blocked: " + str(proposal.get("reason", "unspecified")))
     if (not isinstance(proposal.get("reason"), str) or not proposal["reason"].strip()
             or not isinstance(proposal.get("evidence"), list) or not proposal["evidence"]):
         raise VaultError("Disposition needs a reason and source evidence")
@@ -159,8 +199,6 @@ def validate_proposal(vault, proposal, units, provider=None, signer=None):
                 times = [u["time"] for u in units if u["day"] == day["day"]]
                 if day["time"] not in times:
                     raise VaultError(f"Session time {day['time']} is not a source event on {day['day']} (first {times[0]}, last {times[-1]}); omit it to use the last")
-            if not day.get("sections", {}).get("What Got Done"):
-                raise VaultError("Capture needs an outcome")
         if not attested and seen != source_days:
             missing = ", ".join(sorted(source_days - seen))
             raise VaultError(f"Capture must account for every source-local day in this batch; add a days entry for {missing}")

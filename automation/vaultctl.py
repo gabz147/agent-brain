@@ -17,7 +17,7 @@ from vault_core import (DEFAULT_AUTOMATION, DEFAULT_BACKUPS, DEFAULT_STATE, DEFA
                         is_daily, model_label, now, parse_note_time, read_text, sha, validate)
 from vault_sources import (acknowledged_receipt, matches_source_prefix, source_key, stream_units,
                            verified_receipt, verified_receipts)
-from vault_capture import apply_proposal, finish_pending_receipt, prepared_source
+from vault_capture import apply_proposal, finish_pending_receipt, prepared_source, validate_checkpoint_input
 from vault_hygiene import hygiene, profile_drift, snapshots
 from vault_recall import (SESSION_HEADING, consolidate_context, fact_freshness, find_notes, mark_consolidated,
                           recall_eval, session_brief, unfenced_lines)
@@ -306,7 +306,7 @@ def event_time(value):
 
 def flags_payload(args):
     """The checkpoint JSON an agent would otherwise write, built from repeatable flags."""
-    if args.input:
+    if args.input is not None:
         raise VaultError("Use the summary flags or --input, not both")
     if not args.topic or not args.done:
         raise VaultError("The summary flags need --topic and at least one --done")
@@ -539,17 +539,17 @@ def main(argv=None):
                 "days": sorted({u["day"] for u in units}), "latest_event": {k: units[-1][k] for k in ("day", "time", "end")},
                 "day_times": day_times(units), "units": len(units), "first_evidence": default_evidence(units)[0]}
     if args.command == "checkpoint":
-        flagged = args.topic is not None or any(getattr(args, flag) for flag, _ in SUMMARY_FLAGS)
+        flagged = (any(value is not None for value in (args.topic, args.open, args.day, args.time, args.reason))
+                   or any(getattr(args, flag) for flag, _ in SUMMARY_FLAGS))
         if args.trivial is not None:
-            if args.input is not None or flagged or any(value is not None for value in (args.open, args.day, args.time, args.reason)):
+            if args.input is not None or flagged:
                 raise VaultError("Use --trivial instead of --input or the summary flags, not both")
             payload = {"disposition": "trivial", "reason": args.trivial.strip()}
         elif flagged:
             payload = flags_payload(args)
         else:
             payload = load_input(args.input)
-        if not isinstance(payload, dict):
-            raise VaultError("Checkpoint input must be a JSON object")
+        validate_checkpoint_input(payload)
         if args.transcript:
             if not args.source or not args.session:
                 raise VaultError("--transcript needs --source claude|codex|antigravity and --session")
