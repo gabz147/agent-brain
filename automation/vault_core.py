@@ -5,6 +5,7 @@ knowledge store. No provider calls or scheduled tasks are started by importing.
 """
 from __future__ import annotations
 
+import codecs
 import contextlib
 import datetime as dt
 import hashlib
@@ -546,6 +547,11 @@ def _validate_snapshot(data):
             raise VaultError("Invalid snapshot file name or hash")
 
 
+def snapshot_time(manifest):
+    """A resumed transaction may finish long after its bytes were prepared."""
+    return manifest["completed_at"] if manifest["status"] == "committed" else manifest["time"]
+
+
 def _current_hash(path):
     try:
         return sha(path.read_bytes())
@@ -562,24 +568,35 @@ def _snapshot_bytes(directory, entry, side):
     return data
 
 
-def _verified_size(path, digest):
+def _verified_size(path, digest, *, raw=False):
     size = _snapshot_stat(path).st_size
     actual = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(128 * 1024), b""):
-            actual.update(block)
+    decoder = None if raw else codecs.getincrementaldecoder("utf-8")()
+    try:
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(128 * 1024), b""):
+                actual.update(block)
+                if decoder:
+                    decoder.decode(block)
+            if decoder:
+                decoder.decode(b"", final=True)
+    except UnicodeDecodeError as exc:
+        raise VaultError("Unreadable UTF-8 snapshot image") from exc
     if actual.hexdigest() != digest:
         raise VaultError("Snapshot hash mismatch")
     return size
 
 
-def verify_snapshot(directory, manifest, *, exact=True):
+def verify_snapshot(directory, manifest, *, exact=True, allow_raw_before=False):
     """Check every payload and, for destructive operations, the exact flat layout."""
     expected = {item[side]: item[side + "_sha256"] for side in ("after", "before")
                 for item in manifest["files"] if item[side + "_sha256"] is not None}
     if exact and {p.name for p in directory.iterdir()} != expected.keys() | {"manifest.json"}:
         raise VaultError("Unexpected or missing snapshot files")
-    sizes = {name: _verified_size(directory / name, digest) for name, digest in expected.items()}
+    # Recovery can preserve a damaged current file byte-for-byte. It is not a
+    # usable text restore point and must not displace an older good copy at prune.
+    sizes = {name: _verified_size(directory / name, digest, raw=allow_raw_before and name.endswith(".before"))
+             for name, digest in expected.items()}
     sizes["manifest.json"] = _snapshot_stat(directory / "manifest.json").st_size
     return sizes
 
@@ -650,7 +667,7 @@ class Vault:
                 atomic_json(stage / "manifest.json", manifest)
                 if _read_snapshot(stage) != manifest:
                     raise VaultError("Prepared snapshot manifest changed")
-                verify_snapshot(stage, manifest)
+                verify_snapshot(stage, manifest, allow_raw_before=restore)
                 self._publish_snapshot(stage, directory, previous)
             return self._finish(manifest, fresh=True, restoring=restore)
 
@@ -691,7 +708,7 @@ class Vault:
         if not fresh:
             # Check every before and after image before applying even the first member.
             # Unrelated files left by a crash are neither required nor removed by resume.
-            verify_snapshot(directory, manifest, exact=False)
+            verify_snapshot(directory, manifest, exact=False, allow_raw_before=True)
 
         # A prior process may have died after replace but before recording progress.
         # An editor can then change the note again; zero matching hashes proves nothing.
@@ -758,7 +775,7 @@ class Vault:
             expected = op.get("expected_sha256")
             if expected != (sha(before) if before is not None else None):
                 raise Conflict("File changed before commit: " + rel)
-            old = before.decode("utf-8-sig") if before is not None else ""
+            old = before.decode("utf-8-sig") if before is not None and not (restore and "content" in op) else ""
             formatting_time = op.get("format_updated") is True
             if formatting_time:
                 if restore or before is None or set(op) != {"path", "expected_sha256", "format_updated"}:
@@ -831,7 +848,7 @@ class Vault:
             try:
                 _validate_snapshot(manifest)
                 row.update(time=manifest["time"], reason=manifest["reason"], notes=[item["path"] for item in manifest["files"]])
-                verify_snapshot(directory, manifest, exact=False)
+                verify_snapshot(directory, manifest, exact=False, allow_raw_before=True)
             except (OSError, VaultError) as exc:
                 row["problem"] = str(exc) if isinstance(exc, VaultError) else type(exc).__name__
             found.append(row)
@@ -857,7 +874,8 @@ class Vault:
                 digest = entry[image + "_sha256"]
                 if digest is None:
                     continue
-                item = {"transaction_id": directory.name, "time": manifest["time"], "status": manifest["status"], "image": image}
+                item = {"transaction_id": directory.name, "time": snapshot_time(manifest),
+                        "status": manifest["status"], "image": image}
                 try:
                     size = _verified_size(directory / entry[image], digest)
                 except (OSError, VaultError) as exc:
@@ -893,8 +911,11 @@ class Vault:
                 raise VaultError("Snapshot has no matching version; restore never deletes notes")
             old = _snapshot_bytes(self.backups / snapshot_id, entry, image)
         reason = "Explicit restore from " + snapshot_id + (" (after)" if image == "after" else "")
-        return self.commit([{"path": rel, "expected_sha256": expected_sha256, "content": old.decode("utf-8")}],
-                           "human", reason, restore=True)
+        try:
+            content = old.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise VaultError("Unreadable UTF-8 snapshot image") from exc
+        return self.commit([{"path": rel, "expected_sha256": expected_sha256, "content": content}], "human", reason, restore=True)
 
 
 def daily_path(day):
