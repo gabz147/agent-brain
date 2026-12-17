@@ -6,7 +6,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-from test_vault import Fixture
+from test_vault import Fixture, HEADER
 import vault_core as core
 import vault_hooks as hooks
 import vault_sources as sources
@@ -366,3 +366,120 @@ class AcknowledgmentTests(CheckpointFixture):
         receipt = main(args + self.capture)
         self.assertGreater(receipt["ranges"][-1]["fragments"], 1)
         self.assertEqual(main(args + ["--trivial", "No further changes."])["disposition"], "trivial")
+
+
+class RecoveryTests(CheckpointFixture):
+    def interrupt_receipt(self, args):
+        with mock.patch("vault_capture.record_receipt", side_effect=OSError("fixture interruption")):
+            with self.assertRaisesRegex(OSError, "fixture interruption"):
+                main(args)
+        self.assertFalse(self.coverage.exists())
+        self.assertFalse(self.ack.exists())
+        self.assertFalse(self.outcomes.exists())
+        return next(self.vault.root.rglob("2026-*.md"))
+
+    def test_recovering_missing_receipt_never_claims_later_work(self):
+        transcript = self.transcript()
+        args = self.base_args + self.session + ["--transcript", str(transcript)]
+        end = transcript.stat().st_size
+        daily = self.interrupt_receipt(args + self.capture)
+        original = daily.read_bytes()
+        pending = next((self.vault.state / "checkpoint-pending").glob("*.json"))
+        proof = json.loads(pending.read_bytes())
+        self.assertEqual(set(proof), {"at", "count", "digest"})
+        self.assertNotIn("working change", core.read_text(pending))
+        self.codex_command(transcript, "git commit -m later")
+        self.append_rows(transcript, {"type": "response_item", "timestamp": "2026-09-07T21:42:10Z",
+                                      "payload": {"type": "function_call_output", "output": "Recorded on another day."}})
+        result = main(args + self.capture)
+        self.assertEqual(result["ranges"][-1]["end"], end)
+        self.assertEqual(result["at"], proof["at"])
+        self.assertEqual(json.loads(self.ack.read_bytes())["through"], end)
+        self.assertEqual(daily.read_bytes(), original)
+        self.assertFalse(pending.exists())
+        with self.assertRaisesRegex(core.VaultError, "trivial refused"):
+            main(args + ["--trivial", "Nothing new."])
+
+    def test_recovering_missing_receipt_detects_rewritten_source(self):
+        transcript = self.transcript()
+        args = self.base_args + self.session + ["--transcript", str(transcript)] + self.capture
+        daily = self.interrupt_receipt(args)
+        before = daily.read_bytes()
+        original = transcript.read_bytes()
+        transcript.write_bytes(original.replace(b"Verified the working change", b"Reviewed the working change"))
+        with self.assertRaisesRegex(core.VaultError, "source changed"):
+            main(args)
+        self.assertFalse(self.coverage.exists())
+        self.assertFalse(self.ack.exists())
+        transcript.write_bytes(original)
+        self.assertEqual(main(args)["disposition"], "captured")
+        self.assertEqual(daily.read_bytes(), before)
+
+    def test_orphaned_transaction_does_not_guess_its_source_boundary(self):
+        args = self.base_args + self.session + ["--transcript", str(self.transcript())] + self.capture
+        daily = self.interrupt_receipt(args)
+        before = daily.read_bytes()
+        next((self.vault.state / "checkpoint-pending").glob("*.json")).unlink()
+        with self.assertRaisesRegex(core.VaultError, "already_covered"):
+            main(args)
+        self.assertEqual(daily.read_bytes(), before)
+        self.assertFalse(self.coverage.exists())
+        self.assertFalse(self.ack.exists())
+
+    def test_refused_proposal_has_no_pending_checkpoint(self):
+        args = self.base_args + self.session + ["--transcript", str(self.transcript())]
+        with self.assertRaisesRegex(core.VaultError, "Invalid session topic"):
+            main(args + ["--topic", "  ", "--done", "Test"])
+        self.assertFalse(list((self.vault.state / "checkpoint-pending").glob("*.json")))
+        self.assertFalse(self.coverage.exists())
+        self.assertFalse(self.ack.exists())
+
+    def test_journal_interruption_recovers_exactly_one_outcome(self):
+        args = self.base_args + self.session + ["--transcript", str(self.transcript())] + self.capture
+        for after_append in (False, True):
+            with self.subTest(after_append=after_append):
+                def interrupted(path, row, state):
+                    if after_append:
+                        core.append_jsonl(path, row, state)
+                    raise OSError("journal unavailable")
+
+                attempt = args + ["--reason", "Retry test " + str(after_append)]
+                with mock.patch("vault_capture.append_jsonl", side_effect=interrupted):
+                    with self.assertRaisesRegex(OSError, "journal unavailable"):
+                        main(attempt)
+                receipt = main(attempt)
+                ids = [json.loads(line).get("id") for line in core.read_text(self.outcomes).splitlines()]
+                self.assertEqual(ids.count(receipt["id"]), 1)
+                self.assertFalse(list((self.vault.state / "checkpoint-pending").glob("*.json")))
+
+    def test_resume_finishes_notes_but_requires_checkpoint_retry_for_coverage(self):
+        transcript = self.transcript()
+        args = self.base_args + self.session + ["--transcript", str(transcript)]
+        topic = "00 - Inbox/Release.md"
+        proposal = self.base / "capture.json"
+        proposal.write_text(json.dumps({
+            "days": [{"topic": "Release", "sections": {"What Got Done": ["Reviewed release."]}}],
+            "operations": [{"path": topic, "expected_sha256": None, "content": HEADER + "\n# Release\n"}],
+        }), encoding="utf-8")
+        original_write = core.atomic_bytes
+
+        def interrupt_daily(path, data):
+            if core.is_daily(path):
+                raise OSError("fixture interruption")
+            original_write(path, data)
+
+        with mock.patch.object(core, "atomic_bytes", side_effect=interrupt_daily):
+            with self.assertRaisesRegex(core.VaultError, "resume"):
+                main(args + ["--input", str(proposal)])
+        tx = self.vault.unfinished()[0]["transaction_id"]
+        topic_bytes = self.vault.path(topic).read_bytes()
+        self.assertEqual(main(self.base_args[:-1] + ["resume", tx])["status"], "committed")
+        daily = next(self.vault.root.rglob("2026-*.md"))
+        restored = daily.read_bytes()
+        self.assertFalse(self.coverage.exists())
+        self.assertFalse(self.ack.exists())
+        result = main(args + ["--input", str(proposal)])
+        self.assertEqual(result["transaction_id"], tx)
+        self.assertEqual(json.loads(self.coverage.read_bytes())["receipts"], [result])
+        self.assertEqual(json.loads(self.ack.read_bytes())["receipt_id"], result["id"])
+        self.assertEqual((self.vault.path(topic).read_bytes(), daily.read_bytes()), (topic_bytes, restored))

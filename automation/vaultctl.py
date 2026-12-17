@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import datetime as dt
 import itertools
@@ -16,7 +17,7 @@ from vault_core import (DEFAULT_AUTOMATION, DEFAULT_BACKUPS, DEFAULT_STATE, DEFA
                         is_daily, model_label, now, parse_note_time, read_text, sha, validate)
 from vault_sources import (acknowledged_receipt, matches_source_prefix, source_key, stream_units,
                            verified_receipt, verified_receipts)
-from vault_capture import apply_proposal
+from vault_capture import apply_proposal, finish_pending_receipt, prepared_source
 from vault_hygiene import hygiene, profile_drift, snapshots
 from vault_recall import consolidate_context, fact_freshness, find_notes, mark_consolidated, recall_eval, session_brief
 
@@ -264,24 +265,31 @@ def _save_checkpoint(vault, args, payload, capture_id, units):
         if not matches_source_prefix(receipt, units):
             raise VaultError("Checkpoint source changed; review the transcript and prepare a new checkpoint")
         covered = units[:len(receipt["units"])]
-    signer = _transcript_signer(covered) if units else model_label(args.model)
     reason = payload.get("reason", "Interactive checkpoint" if units else "Attested checkpoint")
     disposition = payload.get("disposition", "captured")
-    evidence = payload.get("evidence") or (default_evidence(covered) if units else None)
-    if retry:
-        if receipt.get("writer_model") != signer:
-            raise VaultError("Checkpoint model changed; review the stored receipt and prepare a new checkpoint")
-        if (receipt["disposition"] != disposition or receipt["reason"] != reason
-                or (evidence and receipt["evidence"] != evidence)):
-            raise VaultError("Stored receipt does not match the requested checkpoint")
-    else:
-        proposal = {"disposition": disposition, "reason": reason,
-                    "evidence": evidence or [workspace_evidence(args.source, args.model)],
-                    "days": payload.get("days", []), "operations": payload.get("operations", []),
-                    "anchors": payload.get("anchors", [])}
-        receipt = apply_proposal(vault, proposal, signer, units, args.source, args.session, capture_id,
-                                 tier="transcript" if units else "attested",
-                                 model_source="transcript" if units else "self-report")
+    boundary = (prepared_source(vault, capture_id, units) if units and not retry and disposition == "captured"
+                else contextlib.nullcontext((covered, None)))
+    with boundary as (covered, covered_at):
+        signer = _transcript_signer(covered) if units else model_label(args.model)
+        evidence = payload.get("evidence") or (default_evidence(covered) if units else None)
+        if retry:
+            if receipt.get("writer_model") != signer:
+                raise VaultError("Checkpoint model changed; review the stored receipt and prepare a new checkpoint")
+            if (receipt["disposition"] != disposition or receipt["reason"] != reason
+                    or (evidence and receipt["evidence"] != evidence)):
+                raise VaultError("Stored receipt does not match the requested checkpoint")
+            if units and disposition == "captured":
+                finish_pending_receipt(vault, receipt)
+        else:
+            if units:
+                fill_days(payload, covered)
+            proposal = {"disposition": disposition, "reason": reason,
+                        "evidence": evidence or [workspace_evidence(args.source, args.model)],
+                        "days": payload.get("days", []), "operations": payload.get("operations", []),
+                        "anchors": payload.get("anchors", [])}
+            receipt = apply_proposal(vault, proposal, signer, covered, args.source, args.session, capture_id,
+                                     tier="transcript" if units else "attested",
+                                     model_source="transcript" if units else "self-report", covered_at=covered_at)
     _acknowledge(vault, args, receipt, units, retry)
     return receipt
 
@@ -294,9 +302,7 @@ def checkpoint(vault, args, payload):
         # Verification output grows the transcript between retries. Bind to the human turn, not that tail.
         prepared = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         capture_id = "live-" + sha((key + ":" + units[0]["id"] + ":" + prepared).encode())
-        payload = copy.deepcopy(payload)
-        fill_days(payload, units)
-        return _save_checkpoint(vault, args, payload, capture_id, units)
+        return _save_checkpoint(vault, args, copy.deepcopy(payload), capture_id, units)
 
 
 SUMMARY_FLAGS = (("done", "What Got Done"), ("next", "What's Still In Progress"), ("decision", "Decisions Made"),
