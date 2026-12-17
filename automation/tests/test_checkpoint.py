@@ -3,10 +3,12 @@ import datetime as dt
 import json
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 from test_vault import Fixture
 import vault_core as core
+import vault_hooks as hooks
 import vault_sources as sources
 from vaultctl import main
 
@@ -29,6 +31,16 @@ class CheckpointFixture(Fixture):
                                 cwd=self.base, timeout=15)
         self.assertIn(result.returncode, (0, 1), result.stderr)
         return result.returncode, json.loads(result.stdout)
+
+    def append_rows(self, transcript, *rows):
+        with transcript.open("a", encoding="utf-8") as output:
+            for row in rows:
+                output.write(json.dumps(row) + "\n")
+
+    def codex_command(self, transcript, command):
+        self.append_rows(transcript, {"type": "response_item", "timestamp": "2026-09-05T21:42:10Z",
+                                      "payload": {"type": "function_call", "name": "exec_command",
+                                                  "arguments": json.dumps({"cmd": command})}})
 
 
 class TrivialCheckpointTests(CheckpointFixture):
@@ -121,10 +133,7 @@ class TrivialCheckpointTests(CheckpointFixture):
         reason = "Read-only explanation."
         main(args + ["--trivial", reason])
         before = self.coverage.read_bytes(), self.ack.read_bytes()
-        with transcript.open("a", encoding="utf-8") as output:
-            output.write(json.dumps({"type": "response_item", "timestamp": "2026-09-05T21:42:10Z",
-                                     "payload": {"type": "function_call", "name": "exec_command",
-                                                 "arguments": json.dumps({"cmd": "git commit -m work"})}}) + "\n")
+        self.codex_command(transcript, "git commit -m work")
         path = self.base / "proposal.json"
         path.write_text(json.dumps({"disposition": "trivial", "reason": reason}), encoding="utf-8")
         with self.assertRaisesRegex(core.VaultError, "trivial refused"):
@@ -133,6 +142,17 @@ class TrivialCheckpointTests(CheckpointFixture):
 
 
 class ReceiptTests(CheckpointFixture):
+    def test_parallel_cli_retries_share_one_outcome(self):
+        args = self.session + ["--transcript", str(self.transcript())] + self.capture
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(self.cli, [args] * 4))
+        code, first = results[0]
+        self.assertEqual(code, 0, first)
+        self.assertEqual(results, [(0, first)] * 4)
+        self.assertEqual(json.loads(core.read_text(self.coverage))["receipts"], [first])
+        self.assertEqual(len(core.read_text(self.outcomes).splitlines()), 1)
+        self.assertEqual(self.vault.inspect(first["anchors"][0]["path"])["text"].count("## Session "), 1)
+
     def test_rewritten_later_unit_is_not_a_retry(self):
         transcript = self.transcript()
         args = self.session + ["--transcript", str(transcript)] + self.capture
@@ -286,3 +306,63 @@ class ReceiptTests(CheckpointFixture):
         core.atomic_json(self.coverage, state)
         self.assertEqual(sources.verified_receipts(self.vault, "codex", "session-1"), [older])
         self.assertEqual(main(args), older)
+
+
+class AcknowledgmentTests(CheckpointFixture):
+    def test_retry_of_earlier_capture_does_not_rewind_the_same_turn(self):
+        transcript = self.transcript()
+        args = self.base_args + self.session + ["--transcript", str(transcript)]
+        first = main(args + self.capture)
+        self.codex_command(transcript, "git commit -m work")
+        second = main(args + ["--topic", "Commit", "--done", "Recorded the change."])
+        self.assertNotEqual(second["id"], first["id"])
+        newer = self.ack.read_bytes()
+        self.assertEqual(main(args + self.capture), first)
+        self.assertEqual(self.ack.read_bytes(), newer)
+        self.assertEqual(main(args + ["--trivial", "No further changes."])["disposition"], "trivial")
+
+    def test_ack_cannot_extend_past_the_persisted_ranges(self):
+        transcript = self.transcript()
+        args = self.base_args + self.session + ["--transcript", str(transcript)]
+        main(args + self.capture)
+        self.codex_command(transcript, "git commit -m work")
+        ack = json.loads(core.read_text(self.ack))
+        ack["through"] = transcript.stat().st_size
+        core.atomic_json(self.ack, ack)
+        with self.assertRaisesRegex(core.VaultError, "trivial refused"):
+            main(args + ["--trivial", "No further changes."])
+
+    def test_same_size_rewrite_does_not_hide_a_codex_command(self):
+        transcript = self.transcript()
+        self.codex_command(transcript, "git status")
+        args = self.base_args + self.session + ["--transcript", str(transcript)]
+        main(args + self.capture)
+        transcript.write_bytes(transcript.read_bytes().replace(b"git status", b"git commit"))
+        with self.assertRaisesRegex(core.VaultError, "trivial refused"):
+            main(args + ["--trivial", "No further changes."])
+
+    def test_claude_ack_checks_the_actual_line_hashes(self):
+        transcript = self.transcript("claude", model="claude-opus-5")
+        self.append_rows(transcript,
+                         {"type": "assistant", "message": {"content": [
+                             {"type": "tool_use", "id": "w", "name": "Edit", "input": {"file_path": "first.py"}}]}},
+                         {"type": "user", "message": {"content": [
+                             {"type": "tool_result", "tool_use_id": "w", "content": "ok"}]}})
+        args = self.base_args + ["--source", "claude", "--session", "session-1", "--transcript", str(transcript)]
+        main(args + self.capture)
+        payload = {"session_id": "session-1", "transcript_path": str(transcript)}
+        self.assertEqual(hooks.stop_gate(payload, self.vault, self.directory)[0], 0)
+        transcript.write_bytes(transcript.read_bytes().replace(b"first.py", b"other.py"))
+        self.assertEqual(hooks.stop_gate(payload, self.vault, self.directory)[0], 2)
+        with self.assertRaisesRegex(core.VaultError, "trivial refused"):
+            main(args + ["--trivial", "No further changes."])
+
+    def test_fragmented_codex_tool_calls_are_one_piece_of_evidence(self):
+        transcript = self.transcript()
+        self.codex_command(transcript, "echo " + "x" * 33_000 + "\ngit commit -m change")
+        args = self.base_args + self.session + ["--transcript", str(transcript)]
+        with self.assertRaisesRegex(core.VaultError, "trivial refused"):
+            main(args + ["--trivial", "Just looking."])
+        receipt = main(args + self.capture)
+        self.assertGreater(receipt["ranges"][-1]["fragments"], 1)
+        self.assertEqual(main(args + ["--trivial", "No further changes."])["disposition"], "trivial")
