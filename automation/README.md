@@ -31,6 +31,9 @@ python vaultctl.py find '<term>' '<second term>'
 python vaultctl.py stamp --model '<verified-runtime-id>'
 python vaultctl.py resume '<transaction-id>'
 python vaultctl.py snapshots [--prune --keep-days 30 [--apply]]
+python vaultctl.py snapshots --note 'Project/Plan.md'
+python vaultctl.py restore '<transaction-id>' 'Project/Plan.md' --expected-sha256 '<current hash>'
+python vaultctl.py restore '<transaction-id>' 'Project/Plan.md' --expect-missing --image after
 python vaultctl.py validate
 python vaultctl.py hygiene
 python vaultctl.py recall-eval [--record]
@@ -48,6 +51,12 @@ Capture is live only. The agent writes each checkpoint in its own session throug
 `already_covered` needs a matching complete daily section; `trivial` needs source evidence and an honest reason. Exit 0, note names, timestamps, unrelated edits, and prose claims cannot certify success.
 
 Upgrading from a release with the drain: the installer removes the retired SessionEnd hook entry. Remove an existing `VaultQueueDrain` task yourself (`Unregister-ScheduledTask -TaskName VaultQueueDrain`); left in place it can no longer start a model and only logs an error. Leftover queue/spool files can be deleted.
+
+## Private runtime files
+
+Keep `state-v2/`, any legacy queue/spool files and journals, logs, toggles, lock files, and snapshots out of public source control. The repository ignores the default in-checkout state locations. Custom directories must also be private.
+
+`automation-state.json` with `paused: true` and scope `afk` pauses the scheduled audit; scope `all` also silences live Stop requests. Agent Pulse controls this toggle. Missing means unpaused; unreadable existing state defers scheduled work. It never discards data.
 
 ## Snapshot retention
 
@@ -73,12 +82,6 @@ Confirm the note and version before restoring. Replace `TX` with its `transactio
 - Missing note: `brain restore TX "Project/Plan.md" --expect-missing --image after` recreates the **result** of a committed change. This works even for the note's first creation. Use `--image before` for the prior version, when listed. Neither command replaces a file that reappears.
 
 `--image` defaults to `before`. `after` is only available for missing notes. On POSIX systems, safe recreation requires a filesystem that supports hard links; otherwise the operation fails rather than risk an overwrite.
-
-## Private runtime files
-
-Keep `state-v2/`, any legacy queue/spool files and journals, logs, toggles, lock files, and snapshots out of public source control. The repository ignores the default in-checkout state locations. Custom directories must also be private.
-
-`automation-state.json` with `paused: true` and scope `afk` pauses the scheduled audit; scope `all` also silences live Stop requests. Agent Pulse controls this toggle. Missing means unpaused; unreadable existing state defers scheduled work. It never discards data.
 
 ## Optional extras
 
