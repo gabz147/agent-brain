@@ -145,7 +145,7 @@ def _stamp(value):
     try:
         stamp = dt.datetime.fromisoformat(iso_normalize(value))
         return stamp if stamp.tzinfo else stamp.astimezone()
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
 
 
@@ -219,6 +219,26 @@ def recent_vault_writes(vault, seconds=MTIME_FALLBACK_SECONDS):
 
 def turnlog_path(vault, key):
     return vault.state / "turnlog" / (key + ".jsonl")
+
+
+def turnlog_events_since(vault, key, covered):
+    """Read each complete event independently; a torn row must not hide later work."""
+    log = turnlog_path(vault, key)
+    if not log.exists():
+        return
+    with log.open("rb") as lines:
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            at = _stamp(row.get("at"))
+            if at and (covered is None or at > covered):
+                paths = row.get("paths")
+                row["paths"] = [p for p in paths if isinstance(p, str) and p] if isinstance(paths, list) else []
+                yield row
 
 
 def gate_path(vault, key):
@@ -369,17 +389,28 @@ def post_tool(vault, agent, payload, extractors, shell_log=False):
 
 
 def controller_commits_since(vault, since):
-    """Non-checkpoint controller commits made after `since`, counted from transaction manifests."""
+    """Count completed non-checkpoint transactions for this vault, not attempts or copied manifests."""
     count = 0
     if not vault.backups.is_dir():
         return 0
     cutoff = since.timestamp() if since else 0
     for entry in os.scandir(vault.backups):
         try:
-            if not entry.is_dir() or entry.stat().st_mtime <= cutoff:
+            # Directory mtime is only a cheap prefilter. Allow for coarse filesystem clocks.
+            if not entry.is_dir(follow_symlinks=False) or entry.stat().st_mtime < cutoff - 2:
                 continue
-            manifest = json.loads(read_text(Path(entry.path) / "manifest.json"))
-            if not str(manifest.get("reason", "")).startswith("Capture "):
+            path = Path(entry.path) / "manifest.json"
+            if path.is_symlink() or not path.is_file():
+                continue
+            manifest = json.loads(read_text(path))
+            if (not isinstance(manifest, dict) or manifest.get("status") != "committed"
+                    or manifest.get("root") != str(vault.root) or manifest.get("transaction_id") != entry.name
+                    or not isinstance(manifest.get("files"), list) or not manifest["files"]):
+                continue
+            completed = _stamp(manifest.get("completed_at"))
+            reason = manifest.get("reason")
+            if (completed and (since is None or completed > since) and isinstance(reason, str)
+                    and reason.strip() and not reason.startswith("Capture ")):
                 count += 1
         except (OSError, ValueError):
             continue
@@ -441,17 +472,7 @@ def stop(vault, agent, payload, current_ms=None, directory=DEFAULT_AUTOMATION, t
             if reference is None:
                 state.update(baseline_git=fingerprint, baseline_at=now().isoformat())
                 reference = fingerprint
-            log = turnlog_path(vault, key)
-            events = []
-            if log.exists():
-                for line in read_text(log).splitlines():
-                    try:
-                        row = json.loads(line)
-                    except ValueError:
-                        continue
-                    at = _stamp(row.get("at"))
-                    if at and (covered is None or at > covered):
-                        events.append(row)
+            events = list(turnlog_events_since(vault, key, covered))
             since = covered or _stamp(state.get("baseline_at"))
             commits = controller_commits_since(vault, since)
             git_changed = "unavailable" not in (fingerprint, reference) and fingerprint != reference

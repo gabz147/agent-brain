@@ -167,7 +167,7 @@ def _turnlog_evidence(vault, args):
     """Writes and durable commands recorded in state-v2/turnlog since the last verified receipt."""
     if not args.source or not args.session:
         return {"writes": [], "durable": 0}
-    from vault_gate import _stamp, turnlog_path
+    from vault_gate import _stamp, turnlog_events_since, turnlog_path
     key = source_key(args.source, args.session)
     log = turnlog_path(vault, key)
     if not log.exists():
@@ -175,16 +175,10 @@ def _turnlog_evidence(vault, args):
     receipts = verified_receipts(vault, args.source, args.session)
     covered = max((s for s in (_stamp(r.get("at")) for r in receipts) if s), default=None)
     writes, durable = [], 0
-    for line in read_text(log).splitlines():
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        at = _stamp(row.get("at"))
-        if at and (covered is None or at > covered):
-            writes.extend(row.get("paths") or [])
-            if row.get("durable"):
-                durable += 1
+    for row in turnlog_events_since(vault, key, covered):
+        writes.extend(row["paths"])
+        if row.get("durable"):
+            durable += 1
     return {"writes": writes, "durable": durable}
 
 
