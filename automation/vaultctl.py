@@ -13,7 +13,7 @@ import sys
 from vault_core import (DEFAULT_AUTOMATION, DEFAULT_BACKUPS, DEFAULT_STATE, DEFAULT_VAULT, Vault, VaultError,
                         ISO_TIME, append_jsonl, atomic_json, brain_config, file_lock, format_note_time, frontmatter,
                         is_daily, model_label, now, parse_note_time, read_text, sha, validate)
-from vault_sources import source_key, stream_units, verified_receipts
+from vault_sources import matches_source_prefix, source_key, stream_units, verified_receipt, verified_receipts
 from vault_capture import apply_proposal
 from vault_hygiene import hygiene, profile_drift, snapshots
 from vault_recall import consolidate_context, fact_freshness, find_notes, mark_consolidated, recall_eval, session_brief
@@ -233,10 +233,22 @@ def check_trivial(vault, args, payload, units=None):
     refuse_trivial(vault, args, units)
 
 
+def _transcript_signer(units):
+    return model_label(next((u["model"] for u in reversed(units) if u.get("model")), None))
+
+
+def check_retry(receipt, proposal, signer):
+    if receipt.get("writer_model") != signer:
+        raise VaultError("Checkpoint model changed; review the stored receipt and prepare a new checkpoint")
+    if any(receipt.get(key) != proposal[key] for key in ("disposition", "reason")):
+        raise VaultError("Stored receipt does not match the requested checkpoint")
+    if receipt.get("tier") != "attested" and receipt["evidence"] != proposal["evidence"]:
+        raise VaultError("Stored receipt does not match the requested source evidence")
+
+
 def checkpoint(vault, args, payload):
     units = live_units(args)
     check_trivial(vault, args, payload, units)
-    signer = model_label(next((u["model"] for u in reversed(units) if u.get("model")), None))
     # Verification tool output grows the transcript between retries. Bind the
     # same prepared checkpoint to its human turn and payload, not that tail.
     prepared = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -246,11 +258,14 @@ def checkpoint(vault, args, payload):
     proposal = {"disposition": payload.get("disposition", "captured"), "reason": payload.get("reason", "Interactive checkpoint"),
                 "evidence": payload.get("evidence") or default_evidence(units),
                 "days": payload.get("days", []), "operations": payload.get("operations", []), "anchors": payload.get("anchors", [])}
-    current_ids = {u["id"] for u in units}
-    receipt = next((r for r in verified_receipts(vault, args.source, args.session)
-                    if r["id"] == capture_id and all(unit in current_ids for unit in r["units"])), None)
+    receipt = verified_receipt(vault, args.source, args.session, capture_id)
     if receipt is None:
-        receipt = apply_proposal(vault, proposal, signer, units, args.source, args.session, capture_id)
+        receipt = apply_proposal(vault, proposal, _transcript_signer(units), units, args.source, args.session, capture_id)
+    else:
+        if not matches_source_prefix(receipt, units):
+            raise VaultError("Checkpoint source changed; review the transcript and prepare a new checkpoint")
+        covered = units[:len(receipt["units"])]
+        check_retry(receipt, proposal, _transcript_signer(covered))
     # A separate acknowledgment is written only after the daily receipt passes.
     atomic_json(vault.state / "live" / (source_key(args.source, args.session) + ".json"),
                 {"turn_key": units[-1]["turn_key"], "receipt_id": receipt["id"], "status": receipt["disposition"],
@@ -322,9 +337,11 @@ def attested_checkpoint(vault, args, payload):
     proposal = {"disposition": payload.get("disposition", "captured"), "reason": payload.get("reason", "Attested checkpoint"),
                 "evidence": payload.get("evidence") or [workspace_evidence(agent, args.model)],
                 "days": payload.get("days", []), "operations": payload.get("operations", []), "anchors": payload.get("anchors", [])}
-    receipt = next((r for r in verified_receipts(vault, agent, session) if r["id"] == capture_id), None)
+    receipt = verified_receipt(vault, agent, session, capture_id)
     if receipt is None:
         receipt = apply_proposal(vault, proposal, signer, [], agent, session, capture_id, tier="attested", model_source="self-report")
+    else:
+        check_retry(receipt, proposal, signer)
     live = vault.state / "live" / (source_key(agent, session) + ".json")
     try:
         transcript_ack = live.exists() and json.loads(read_text(live)).get("through") is not None
