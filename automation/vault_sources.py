@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import re
 
-from vault_core import VaultError, atomic_json, file_lock, is_daily, iso_normalize, read_text, sha
+from vault_core import VaultError, atomic_json, file_lock, is_daily, iso_normalize, model_label, read_text, sha
 from vault_recall import daily_session_blocks
 
 AGENT_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$")
@@ -36,7 +36,7 @@ def local_stamp(value):
         if stamp.tzinfo is None:
             stamp = stamp.replace(tzinfo=dt.timezone.utc)
         return stamp.astimezone()
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
 
 
@@ -273,13 +273,23 @@ def _valid_proof(receipt):
     if not all(isinstance(item, dict) for item in evidence):
         return False
     provider = receipt["provider"]
+    writer = receipt.get("writer_model")
+    if (not isinstance(writer, str) or not writer.strip()
+            or not isinstance(receipt.get("at"), str) or not local_stamp(receipt["at"])):
+        return False
     if receipt.get("tier") == "attested":
-        return (not ids and not ranges and receipt.get("model_source") == "self-report"
-                and all(e.get("kind") == "attested" and e.get("agent") == provider for e in evidence))
+        try:
+            return (not ids and not ranges and receipt.get("model_source") == "self-report"
+                    and all(e.get("kind") == "attested" and e.get("agent") == provider
+                            and ("model" not in e or model_label(e["model"]) == writer) for e in evidence))
+        except VaultError:
+            return False
     # Earlier transcript receipts predate the tier and model_source labels.
     if (receipt.get("tier", "transcript") != "transcript" or receipt.get("model_source", "transcript") != "transcript"
             or not ids or len(ids) != len(ranges)):
         return False
+    # A live checkpoint covers whole lines. Historical queue batches could split a line.
+    live = receipt["id"].startswith("live-")
     previous = None
     for unit_id, span in zip(ids, ranges):
         if not isinstance(span, dict) or any(type(span.get(k)) is not int for k in ("start", "end", "fragment", "fragments")):
@@ -292,9 +302,14 @@ def _valid_proof(receipt):
         if previous and span["start"] < previous["end"]:
             # Multiple fragments of one line have identical byte spans.
             if (any(span[key] != previous[key] for key in ("start", "end", "line_sha256", "fragments"))
-                    or span["fragment"] <= previous["fragment"]):
+                    or span["fragment"] <= previous["fragment"]
+                    or (live and span["fragment"] != previous["fragment"] + 1)):
                 return False
+        elif live and (span["fragment"] != 0 or (previous and previous["fragment"] + 1 != previous["fragments"])):
+            return False
         previous = span
+    if live and previous["fragment"] + 1 != previous["fragments"]:
+        return False
     known = set(ids)
     return len(known) == len(ids) and all(isinstance(e.get("unit_id"), str) and e["unit_id"] in known
                                          and isinstance(e.get("quote"), str) and len(e["quote"].strip()) >= 8
@@ -325,7 +340,7 @@ def _valid_receipt(vault, receipt, provider, session_id, cache=None):
         return False
     anchors = receipt.get("anchors", [])
     if receipt.get("disposition") == "trivial":
-        return not anchors
+        return anchors == []
     if receipt.get("disposition") not in ("captured", "already_covered") or not isinstance(anchors, list) or not anchors:
         return False
     capture_id = receipt["id"] if receipt["disposition"] == "captured" else None

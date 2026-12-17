@@ -328,6 +328,10 @@ class ReceiptTests(CheckpointFixture):
             ("overlap", lambda r: r["ranges"][0].update(end=r["ranges"][1]["end"])),
             ("wrong hash", lambda r: r["ranges"][0].update(line_sha256="0" * 64)),
             ("invalid fragment", lambda r: r["ranges"][0].update(fragments=0)),
+            ("unfinished line", lambda r: r["ranges"][0].update(fragments=2)),
+            ("unfinished tail", lambda r: r["ranges"][-1].update(fragments=2)),
+            ("no writer", lambda r: r.update(writer_model="")),
+            ("no timestamp", lambda r: r.update(at="unknown")),
             ("unknown evidence", lambda r: r["evidence"][0].update(unit_id="other")),
             ("attested tier", lambda r: r.update(tier="attested")),
         ):
@@ -337,6 +341,35 @@ class ReceiptTests(CheckpointFixture):
                 core.atomic_json(self.coverage, state)
                 self.assertEqual(sources.verified_receipts(self.vault, "codex", "session-1"), [])
                 with self.assertRaises(core.VaultError):
+                    main(args)
+
+    def test_missing_fragments_do_not_cover_an_entire_tool_call(self):
+        transcript = self.transcript()
+        self.codex_command(transcript, "echo " + "x" * 33_000 + "\ngit commit -m late")
+        args = self.base_args + self.session + ["--transcript", str(transcript)]
+        first = main(args + self.capture)
+        self.assertEqual(first["ranges"][-1]["fragments"], 3)
+        original = self.coverage.read_bytes()
+        for index in (-3, -2, -1):
+            with self.subTest(index=index):
+                state = json.loads(original)
+                for key in ("ranges", "units"):
+                    state["receipts"][0][key].pop(index)
+                core.atomic_json(self.coverage, state)
+                self.assertEqual(sources.verified_receipts(self.vault, "codex", "session-1"), [])
+                with self.assertRaisesRegex(core.VaultError, "trivial refused"):
+                    main(args + ["--trivial", "No work."])
+
+    def test_attested_model_is_rechecked_when_reading_receipts(self):
+        args = self.base_args + self.session + ["--model", "gpt-6"] + self.capture
+        main(args)
+        state = json.loads(core.read_text(self.coverage))
+        for replacement in ("other-model", "auto", None):
+            with self.subTest(replacement=replacement):
+                state["receipts"][0]["evidence"][0]["model"] = replacement
+                core.atomic_json(self.coverage, state)
+                self.assertEqual(sources.verified_receipts(self.vault, "codex", "session-1"), [])
+                with self.assertRaisesRegex(core.VaultError, "no longer verifies"):
                     main(args)
 
     def test_transcript_receipts_from_before_tiers_still_verify(self):
