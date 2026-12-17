@@ -52,12 +52,13 @@ def parse_day(value):
     """ISO `2026-09-28` or readable `September 28, 2026`."""
     value = value.strip()
     try:
-        return dt.date.fromisoformat(value[:10])
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            return dt.date.fromisoformat(value)
+        match = re.fullmatch(r"([A-Za-z]+) ([1-9]\d?), (\d{4})", value)
+        if match and match.group(1).capitalize() in MONTHS:
+            return dt.date(int(match.group(3)), MONTHS.index(match.group(1).capitalize()) + 1, int(match.group(2)))
     except ValueError:
         pass
-    match = re.fullmatch(r"([A-Za-z]+) ([1-9]\d?), (\d{4})", value)
-    if match and match.group(1).capitalize() in MONTHS:
-        return dt.date(int(match.group(3)), MONTHS.index(match.group(1).capitalize()) + 1, int(match.group(2)))
     return None
 
 
@@ -279,21 +280,30 @@ def _leading_day(value):
 
 def note_start(vault, note):
     """Default window for --note: the older of its handoff `_Last updated:` date and frontmatter `updated`."""
-    path = next((p for p, _ in _live_notes(vault) if not is_daily(p) and p.stem.lower() == note.strip().lower()), None)
-    if path is None:
+    matches = [p for p, rel in _live_notes(vault) if not is_daily(p) and _note_matches(rel, note)]
+    if not matches:
         raise VaultError("--note: no live note named " + note)
-    text = read_text(path)
+    if len(matches) > 1:
+        raise VaultError("--note: ambiguous name; include the folder path for " + note)
+    text = read_text(matches[0])
     fields, _ = frontmatter(text)
-    handoff = re.search(r"^_Last updated:\s*(.+)$", text, re.M)
-    dates = [d for d in (_leading_day(fields.get("updated", "")), _leading_day(handoff.group(1) if handoff else "")) if d]
+    handoff = next((line.partition(":")[2] for _, line in unfenced_lines(text) if line.startswith("_Last updated:")), "")
+    dates = [d for d in (_leading_day(fields.get("updated", "")), _leading_day(handoff)) if d]
     return min(dates) if dates else None
 
 
-def _mentions(session, note):
-    key = note.strip().lower()
-    if key in session["heading"].lower():
-        return True
-    return any(link.strip().lower() == key for item in session["sections"].get("Notes Touched", []) for link in WIKILINK.findall(item))
+def _touched_links(session, by_stem):
+    """One entry per touched note, retaining qualified paths where bare names collide."""
+    links = {}
+    for item in session["sections"].get("Notes Touched", []):
+        for link in WIKILINK.findall(item):
+            key = link.strip()
+            names = by_stem.get(_link_key(key).rsplit("/", 1)[-1], [])
+            matches = [name for name in names if _note_matches(name, key)]
+            if len(matches) == 1:
+                key = Path(matches[0]).stem if len(names) == 1 else matches[0][:-3]
+            links[key] = matches
+    return links
 
 
 def consolidate_context(vault, days=None, since=None, note=None):
@@ -318,37 +328,39 @@ def consolidate_context(vault, days=None, since=None, note=None):
             start = dt.date.fromisoformat(state["through"]) + dt.timedelta(days=1)
         else:
             start = today - dt.timedelta(days=6)
-    stems = {path.stem.lower() for path, _ in _live_notes(vault)}
+    by_stem, dailies = {}, []
+    for path, rel in _live_notes(vault):
+        by_stem.setdefault(path.stem.casefold(), []).append(rel)
+        day = parse_day(path.stem) if is_daily(path) else None
+        if day and start <= day <= today:
+            dailies.append((day, path, rel))
     listed = []
     touched, open_items, decisions, dead_ends, unresolved, sessions_seen = {}, [], [], [], set(), 0
     covered = []
-    for path, rel in _live_notes(vault):
-        if not is_daily(path):
-            continue
-        day = dt.date.fromisoformat(path.stem)
-        if not start <= day <= today:
-            continue
+    # Month folders sort by month first. Order the actual sessions, not just the date summary.
+    for _, path, rel in sorted(dailies):
         covered.append(path.stem)
         for session in daily_sessions(read_text(path)):
-            if note and not _mentions(session, note):
+            links = _touched_links(session, by_stem)
+            if (note and _link_key(note) not in session["heading"].casefold()
+                    and not any(_note_matches(paths[0] if len(paths) == 1 else key, note)
+                                for key, paths in links.items())):
                 continue
             sessions_seen += 1
             ref = {"daily": rel, "session": session["heading"]}
             if note:
                 listed.append(ref)
             sections = session["sections"]
-            for item in sections.get("Notes Touched", []):
-                for link in WIKILINK.findall(item):
-                    key = link.strip()
-                    touched.setdefault(key, []).append(ref)
-                    if key.lower() not in stems:
-                        unresolved.add(key)
+            for key, paths in links.items():
+                touched.setdefault(key, []).append(ref)
+                if not paths:
+                    unresolved.add(key)
             open_items += [{**ref, "item": _clip(i)} for i in sections.get("What's Still In Progress", [])]
             decisions += [{**ref, "item": _clip(i)} for i in sections.get("Decisions Made", [])]
             dead_ends += [{**ref, "item": _clip(i)} for s in ("What Got Done", "What's Still In Progress")
                           for i in sections.get(s, []) if DEAD_END_HINT.search(i)]
     result = {"outcome": "context", "from": start.isoformat(), "through": today.isoformat(),
-              "days_with_notes": sorted(covered), "sessions": sessions_seen,
+              "days_with_notes": covered, "sessions": sessions_seen,
               "last_marked": state.get("through"), "state_file": str(state_path),
               "touched_notes": sorted(({"note": k, "sessions": len(v), "refs": v[:5]} for k, v in touched.items()),
                                       key=lambda row: -row["sessions"]),
@@ -439,19 +451,23 @@ BRIEF_LINE = 160
 HOOK_ERROR_DAYS = 7
 
 
-def _clip_to(text, limit):
-    """Clip to a UTF-8 byte budget, since the brief's cap is in bytes."""
-    text = " ".join(text.split())
-    if len(text.encode("utf-8")) <= limit:
+def _byte_cap(text, limit):
+    """Cut once at a UTF-8 boundary, without repeatedly encoding an oversized note."""
+    raw = text.encode("utf-8")
+    if len(raw) <= limit:
         return text
-    while text and len(text.encode("utf-8")) > limit - 3:
-        text = text[:-1]
-    return text + "…"
+    if limit < 3:
+        return raw[:max(0, limit)].decode("utf-8", errors="ignore")
+    return raw[:limit - 3].decode("utf-8", errors="ignore") + "…"
+
+
+def _clip_to(text, limit):
+    return _byte_cap(" ".join(text.split()), limit)
 
 
 def latest_daily(vault):
     """The newest dated daily note: day, Open line and session headings, read without the bodies."""
-    dailies = [p for p in vault.notes() if is_daily(p)]
+    dailies = [p for p in vault.notes() if is_daily(p) and parse_day(p.stem)]
     if not dailies:
         return None
     path = max(dailies, key=lambda p: p.stem)  # stems are ISO dates; month folders sort by month, not year
@@ -469,10 +485,11 @@ def active_now(vault):
     info = vault.inspect("Active Priorities.md")
     if info["text"] is None:
         return []
-    section = re.search(r"^## Active Now\r?\n(.*?)(?=^## |\Z)", info["text"], re.S | re.M)
-    items = []
-    for line in (section.group(1).splitlines() if section else []):
-        if line.startswith("- ") and line.strip() != "- None":
+    items, active = [], False
+    for _, line in unfenced_lines(info["text"]):
+        if line.startswith(("# ", "## ")):
+            active = line.strip() == "## Active Now"
+        elif active and line.startswith("- ") and line.strip() != "- None":
             items.append(re.sub(r"\s*`touched: \d{4}-\d{2}-\d{2}`", "", line[2:]).strip())
     return items
 
@@ -499,7 +516,7 @@ def recent_hook_errors(automation_dir, days=HOOK_ERROR_DAYS):
 def session_brief(vault, automation_dir=None, cap=BRIEF_CAP):
     """Plain-text continuity for the start of a session: navigation, never evidence. Reads only; never raises."""
     if not (vault.root / "VAULT-INDEX.md").is_file():
-        return f"Brain: no vault at {vault.root}; run the Agent Brain setup."
+        return _byte_cap(f"Brain: no vault at {vault.root}; run the Agent Brain setup.", cap)
     lines = []  # (priority, text); the lowest priority is dropped first under the cap
 
     def add(priority, text):
@@ -563,4 +580,4 @@ def session_brief(vault, automation_dir=None, cap=BRIEF_CAP):
             break
         if lines[i][0] < 8:
             kept.discard(i)
-    return "\n".join(lines[i][1] for i in sorted(kept))
+    return _byte_cap("\n".join(lines[i][1] for i in sorted(kept)), cap)

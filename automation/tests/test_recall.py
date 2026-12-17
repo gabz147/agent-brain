@@ -165,6 +165,59 @@ class RecallTests(Fixture):
         report = recall.fact_freshness(self.vault)
         self.assertEqual(report["volatile_without_markers"][0]["path"], "Machine Inventory.md")
 
+    def test_invalid_calendar_days_cannot_hide_notes_or_move_the_mark(self):
+        self.write("Facts.md", "\n# Facts\n- Check this (as of February 30, 2026).\n")
+        self.daily(day="2026-12-30")
+        broken = self.vault.root / "01 - Daily Notes/2026-12-32.md"
+        broken.write_text(HEADER + "\n# Wrong day\n", encoding="utf-8")
+        self.assertEqual(recall.latest_daily(self.vault)["day"], "2026-12-30")
+        self.assertEqual(recall.fact_freshness(self.vault)["unparsed"][0]["marker"], "(as of February 30, 2026)")
+        with patch.object(recall, "_today", return_value=dt.date(2027, 1, 1)):
+            self.assertEqual(recall.consolidate_context(self.vault)["days_with_notes"], ["2026-12-30"])
+            for bad in ("2026-12-30oops", "2026-12-32", "20261230", "February 30, 2026"):
+                with self.subTest(bad=bad), self.assertRaises(core.VaultError):
+                    recall.mark_consolidated(self.vault, bad)
+        self.assertFalse((self.vault.state / "consolidation.json").exists())
+
+    def test_consolidation_orders_sessions_by_day_and_counts_one_touch_per_session(self):
+        self.write("Projects/Plan.md", "\n# Plan\n")
+        for day in ("2026-12-31", "2027-01-01"):
+            sections = dict(SECTIONS, **{"Notes Touched": ["[[Projects/Plan]]", "[[Projects/Plan.md|topic]]", "[[Plan]]"],
+                                        "Decisions Made": ["Decided on " + day]})
+            op = core.daily_operation(self.vault, day, "3:00 PM", "Review", sections, "astra", f"<!-- {day} -->")
+            self.vault.commit([op], "astra", "fixture")
+        before = self.snapshot()
+        with patch.object(recall, "_today", return_value=dt.date(2027, 1, 1)):
+            report = recall.consolidate_context(self.vault, days=2, note="Plan")
+            qualified = recall.consolidate_context(self.vault, days=2, note="Projects/Plan.md")
+        self.assertEqual(report["listed_sessions"], qualified["listed_sessions"])
+        self.assertEqual(report["sessions"], 2)
+        self.assertEqual([entry["item"] for entry in report["decisions"]], ["Decided on 2026-12-31", "Decided on 2027-01-01"])
+        self.assertEqual(report["unresolved_links"], [])
+        self.assertEqual([row["sessions"] for row in report["touched_notes"]], [2])
+        self.assertEqual(report["touched_notes"][0]["refs"], report["listed_sessions"])
+        self.assertEqual(before, self.snapshot())
+
+    def test_consolidation_requires_a_path_to_choose_between_duplicate_handoffs(self):
+        for name, day in (("A", "2026-01-01"), ("B", "2026-03-02")):
+            self.write(name + "/Plan.md", "\n# Plan\n\n~~~\n_Last updated: 2020-01-01_\n~~~\n"
+                       f"## Handoff\n_Last updated: {day}_\n")
+        with self.assertRaisesRegex(core.VaultError, "ambiguous"):
+            recall.note_start(self.vault, "Plan")
+        self.assertEqual(recall.note_start(self.vault, "B/Plan.md"), dt.date(2026, 3, 2))
+
+    def test_session_brief_honors_small_byte_caps_and_skips_example_tasks(self):
+        self.write("VAULT-INDEX.md", "\n# Index\n")
+        self.write("Active Priorities.md", "\n# Priorities\n\n~~~md\n## Active Now\n- Example\n~~~\n"
+                   "## Active Now\n- Read notes\n~~~md\n- Example\n~~~\n## Later\n- Other\n")
+        self.assertEqual(recall.active_now(self.vault), ["Read notes"])
+        for limit in (0, 1, 2, 3, 6, 7, 18, 100):
+            with self.subTest(limit=limit):
+                clipped = recall._clip_to("🐛" * 200, limit)
+                self.assertLessEqual(len(clipped.encode()), limit)
+                self.assertNotIn("\ufffd", clipped)
+                self.assertLessEqual(len(recall.session_brief(self.vault, cap=limit).encode()), limit)
+
     def drift_vault(self, marker):
         def note(rel, text):
             path = self.vault.root / rel
