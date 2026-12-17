@@ -379,12 +379,31 @@ class ReceiptTests(CheckpointFixture):
         older = state["receipts"][0]
         older.pop("tier")
         older.pop("model_source")
+        older.pop("days")
         core.atomic_json(self.coverage, state)
         self.assertEqual(sources.verified_receipts(self.vault, "codex", "session-1"), [older])
         self.assertEqual(main(args), older)
 
 
 class AcknowledgmentTests(CheckpointFixture):
+    def test_new_work_in_a_previously_ignored_gap_is_not_covered(self):
+        transcript = self.transcript("claude", model="claude-opus-5")
+        human, final = transcript.read_bytes().splitlines(keepends=True)
+        rows = [{"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "w", "name": "Edit", "input": {"file_path": "result.py"}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "w", "content": "ok"}]}}]
+        edit = "".join(json.dumps(row) + "\n" for row in rows).encode()
+        ignored = b'{"type":"progress"}'.ljust(len(edit) - 1) + b"\n"
+        transcript.write_bytes(human + ignored + final)
+        args = self.base_args + ["--source", "claude", "--session", "session-1", "--transcript", str(transcript)]
+        receipt = main(args + self.capture)
+        transcript.write_bytes(human + edit + final)
+        self.assertEqual(transcript.stat().st_size, receipt["ranges"][-1]["end"])
+        payload = {"session_id": "session-1", "transcript_path": str(transcript)}
+        self.assertEqual(hooks.stop_gate(payload, self.vault, self.directory)[0], 2)
+        with self.assertRaisesRegex(core.VaultError, "trivial refused"):
+            main(args + ["--trivial", "Nothing new."])
+
     def test_late_claude_tool_results_are_matched_across_the_receipt_boundary(self):
         transcript = self.transcript("claude", model="claude-opus-5")
         self.append_rows(transcript, {"type": "assistant", "message": {"content": [
@@ -600,6 +619,27 @@ class DailyAnchorTests(CheckpointFixture):
         text = core.read_text(self.daily_file)
         self.session_text = text[text.index("## Session "):].rstrip()
         self.covered_args = self.base_args + self.session + ["--model", "gpt-6"]
+
+    def test_multiday_capture_requires_every_original_anchor(self):
+        transcript = self.transcript()
+        self.append_rows(transcript, {"type": "response_item", "timestamp": "2026-09-07T21:42:10Z",
+                                      "payload": {"type": "function_call_output", "output": "Reviewed another day."}})
+        days = sorted({u["day"] for u in sources.stream_units(transcript, "codex", "session-1")})
+        proposal = self.base / "days.json"
+        proposal.write_text(json.dumps({"days": [{"topic": "Review", "day": day,
+                                                   "sections": {"What Got Done": ["Checked " + day]}} for day in days]}),
+                            encoding="utf-8")
+        args = self.base_args + self.session + ["--transcript", str(transcript), "--input", str(proposal)]
+        receipt = main(args)
+        self.assertEqual(len(receipt["anchors"]), 2)
+        original = self.coverage.read_bytes()
+        for replacement in (receipt["anchors"][:1], receipt["anchors"][:1] * 2):
+            state = json.loads(original)
+            state["receipts"][0]["anchors"] = replacement
+            core.atomic_json(self.coverage, state)
+            self.assertEqual(sources.verified_receipts(self.vault, "codex", "session-1"), [])
+            with self.assertRaisesRegex(core.VaultError, "no longer verifies"):
+                main(args)
 
     def covered(self, anchor):
         source = self.base / "covered.json"

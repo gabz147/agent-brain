@@ -274,6 +274,9 @@ def apply_proposal(vault, proposal, signer, units, provider, session_id, capture
                "disposition": proposal["disposition"], "reason": proposal["reason"], "evidence": proposal["evidence"],
                "units": [u["id"] for u in units], "ranges": source_ranges(units),
                "anchors": anchors, "writer_model": signer, "transaction_id": (result or {}).get("transaction_id")}
+    if daily_paths:
+        # Preserve the expected set independently of the anchor list, including for attested backfills.
+        receipt["days"] = [day["day"] for day in proposal["days"]]
     record_receipt(vault, provider, session_id, receipt)
     persisted = verified_receipt(vault, provider, session_id, capture_id)
     if persisted != receipt:

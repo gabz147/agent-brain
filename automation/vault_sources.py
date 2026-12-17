@@ -344,7 +344,13 @@ def _valid_receipt(vault, receipt, provider, session_id, cache=None):
     if receipt.get("disposition") not in ("captured", "already_covered") or not isinstance(anchors, list) or not anchors:
         return False
     capture_id = receipt["id"] if receipt["disposition"] == "captured" else None
-    return all(anchor_valid(vault, anchor, capture_id, cache) for anchor in anchors)
+    if not all(anchor_valid(vault, anchor, capture_id, cache) for anchor in anchors):
+        return False
+    if capture_id:
+        days = [Path(anchor["path"]).stem for anchor in anchors]
+        # Older receipts have no separate day list; never accept duplicate days in either format.
+        return len(set(days)) == len(days) and receipt.get("days", days) == days
+    return True
 
 
 def verified_receipts(vault, provider, session_id):
