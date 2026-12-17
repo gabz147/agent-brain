@@ -310,6 +310,37 @@ class ReceiptTests(CheckpointFixture):
 
 
 class AcknowledgmentTests(CheckpointFixture):
+    def test_late_claude_tool_results_are_matched_across_the_receipt_boundary(self):
+        transcript = self.transcript("claude", model="claude-opus-5")
+        self.append_rows(transcript, {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "failed", "name": "Write", "input": {"file_path": "never.py"}},
+            {"type": "tool_use", "id": "late", "name": "Edit", "input": {"file_path": "change.py"}}]}})
+        args = self.base_args + ["--source", "claude", "--session", "session-1", "--transcript", str(transcript)]
+        payload = {"session_id": "session-1", "transcript_path": str(transcript)}
+        main(args + self.capture)
+        self.append_rows(transcript, {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "failed", "is_error": True, "content": "failed"}]}})
+        self.assertEqual(hooks.stop_gate(payload, self.vault, self.directory)[0], 0)
+        self.append_rows(transcript, {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "late", "content": "ok"}]}})
+        self.assertEqual(hooks.stop_gate(payload, self.vault, self.directory)[0], 2)
+        with self.assertRaisesRegex(core.VaultError, "1 vault/project writes"):
+            main(args + ["--trivial", "No further changes."])
+        main(args + ["--topic", "Follow-up", "--done", "Recorded the late edit."])
+        self.assertEqual(hooks.stop_gate(payload, self.vault, self.directory)[0], 0)
+
+    def test_structured_codex_arguments_count_as_work(self):
+        patch = "*** Begin Patch\n*** Update File: work.py\n@@\n-old\n+new\n*** End Patch"
+        for name, arguments in (("apply_patch", json.dumps({"input": patch})), ("apply_patch", {"patch": patch}),
+                                ("exec_command", {"cmd": "git commit -m work"})):
+            transcript = self.transcript()
+            self.append_rows(transcript, {"type": "response_item", "timestamp": "2026-09-05T21:42:10Z",
+                                          "payload": {"type": "function_call", "name": name, "arguments": arguments}})
+            args = self.base_args + self.session + ["--transcript", str(transcript)]
+            with self.subTest(name=name, arguments=arguments), self.assertRaisesRegex(core.VaultError, "trivial refused"):
+                main(args + ["--trivial", "No work."])
+        self.assertFalse(self.coverage.exists())
+
     def test_retry_of_earlier_capture_does_not_rewind_the_same_turn(self):
         transcript = self.transcript()
         args = self.base_args + self.session + ["--transcript", str(transcript)]

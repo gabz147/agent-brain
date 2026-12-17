@@ -146,17 +146,19 @@ def _codex_transcript_evidence(vault, args, units=None):
             continue
         name = payload.get("name") or ""
         raw_args = payload.get("input") or payload.get("arguments") or ""
+        if isinstance(raw_args, str) and raw_args.lstrip().startswith("{"):
+            try:
+                raw_args = json.loads(raw_args)
+            except ValueError:
+                pass
         if name == "apply_patch":
             from vault_gate import patch_paths
-            writes.extend(p for p in patch_paths(raw_args) if not re.search(r"(?i)[\\/](?:temp|scratchpad)[\\/]", p))
+            patch = raw_args
+            if isinstance(raw_args, dict):
+                patch = raw_args.get("input") or raw_args.get("patch") or raw_args.get("command") or raw_args.get("patch_text")
+            writes.extend(p for p in patch_paths(patch) if not re.search(r"(?i)[\\/](?:temp|scratchpad)[\\/]", p))
         elif name in ("shell_command", "exec_command", "shell"):
-            cmd = raw_args
-            if isinstance(raw_args, str) and raw_args.lstrip().startswith("{"):
-                try:
-                    parsed = json.loads(raw_args)
-                    cmd = parsed.get("command") or parsed.get("cmd") or raw_args
-                except ValueError:
-                    pass
+            cmd = (raw_args.get("command") or raw_args.get("cmd") or "") if isinstance(raw_args, dict) else raw_args
             pieces = [piece for piece in re.split(r"[;\n]|&&|\|\|", str(cmd)) if piece.strip()]
             if any(durable_command(piece) for piece in pieces):
                 durable += 1
@@ -187,8 +189,9 @@ def refuse_trivial(vault, args, units=None):
     from vault_hooks import antigravity_signals, latest_antigravity_turn, latest_turn, signals, since_acknowledgment
     evidence = {"writes": [], "durable": 0}
     if args.transcript and args.source == "claude":
-        rows, _ = since_acknowledgment(vault, args.session, latest_turn(args.transcript), provider="claude")
-        evidence = signals(rows) if rows else evidence
+        turn = latest_turn(args.transcript)
+        rows, _ = since_acknowledgment(vault, args.session, turn, provider="claude")
+        evidence = signals(rows, turn=turn) if rows else evidence
     elif args.transcript and args.source == "antigravity":
         rows, _ = since_acknowledgment(vault, args.session, latest_antigravity_turn(args.transcript), provider="antigravity")
         evidence = antigravity_signals(rows) if rows else evidence
