@@ -62,7 +62,8 @@ def latest_turn(path, initial_bytes=256 * 1024):
     return []
 
 
-def signals(rows):
+def signals(rows, *, turn=()):
+    """Count only new results, using the whole turn to identify calls still pending at checkpoint time."""
     calls, succeeded, text_chars = {}, set(), 0
     for row in rows[1:]:
         content = row.get("message", {}).get("content", [])
@@ -78,6 +79,15 @@ def signals(rows):
                 calls[block.get("id")] = block
             elif kind == "tool_result" and not block.get("is_error", False):
                 succeeded.add(block.get("tool_use_id"))
+    missing = succeeded - calls.keys()
+    if missing:
+        for row in turn:
+            content = row.get("message", {}).get("content")
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("id") in missing:
+                    calls[block["id"]] = block
     writes, shells, durable = [], [], []
     for call_id in succeeded:
         call = calls.get(call_id, {})
@@ -298,13 +308,13 @@ def transcript_delta(vault, session_id, transcript, current_ms, provider="claude
     if not rows:
         return None
     turn_key = str(rows[0].get("uuid") or rows[0].get("timestamp"))
-    rows, through = since_acknowledgment(vault, session_id, rows, provider="claude")
-    evidence = signals(rows)
+    recent, through = since_acknowledgment(vault, session_id, rows, provider="claude")
+    evidence = signals(recent, turn=rows)
     durable = bool(evidence["writes"] or evidence["durable"])
     # After this turn's checkpoint, only later writes or durable commands count.
     substantive = evidence["substantive"] and not (through is not None and not durable)
     # An orchestration still waiting on background agents checkpoints once, at the end.
-    if substantive and not durable and pending_agents(rows, current_ms):
+    if substantive and not durable and pending_agents(recent, current_ms):
         substantive = False
     return {"turn_key": turn_key, "through": through, "substantive": substantive}
 
