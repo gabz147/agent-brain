@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import time
 import uuid
 
@@ -435,6 +436,104 @@ def append_jsonl(path, data, state=DEFAULT_STATE):
             out.write((json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
             out.flush()
             os.fsync(out.fileno())
+
+
+SNAPSHOT_ID = re.compile(r"[A-Za-z0-9_-]{1,120}")
+SNAPSHOT_HASH = re.compile(r"[0-9a-f]{64}")
+
+
+def _snapshot_stat(path, *, directory=False):
+    """Reject links, junctions and non-regular files before opening any snapshot data."""
+    info = path.lstat()
+    plain = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+    if not plain or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise VaultError("Not a plain snapshot directory or file")
+    return info
+
+
+def _snapshot_object(pairs):
+    data = dict(pairs)
+    if len(pairs) != len(data):
+        raise VaultError("Duplicate snapshot manifest key")
+    return data
+
+
+def snapshot_manifest(vault, txid):
+    """Recognize the writer's v2 format. Never guess ownership, file names or age."""
+    if not isinstance(txid, str) or not SNAPSHOT_ID.fullmatch(txid):
+        raise VaultError("Invalid snapshot id")
+    directory = vault.backups / txid
+    _snapshot_stat(directory, directory=True)
+    path = directory / "manifest.json"
+    if _snapshot_stat(path).st_size > 2 * 1024 * 1024:
+        raise VaultError("Oversized snapshot manifest")
+    try:
+        data = json.loads(read_text(path), object_pairs_hook=_snapshot_object)
+    except (ValueError, RecursionError) as exc:
+        raise VaultError("Unreadable snapshot manifest") from exc
+    if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 2:
+        raise VaultError("Unknown snapshot format")
+    known = {"version", "transaction_id", "root", "time", "signer", "reason", "status", "files", "completed_at", "error"}
+    if data.keys() - known:
+        raise VaultError("Unknown snapshot manifest fields")
+    if data.get("root") != str(vault.root) or data.get("transaction_id") != txid:
+        raise VaultError("Snapshot belongs to another vault or transaction")
+    if (data.get("status") not in ("committed", "prepared", "interrupted", "abandoned")
+            or not isinstance(data.get("signer"), str) or not isinstance(data.get("reason"), str)
+            or not isinstance(data.get("error", ""), str)):
+        raise VaultError("Unknown snapshot status or identity")
+    for field in ("time", "completed_at"):
+        if field == "completed_at" and field not in data and data["status"] != "committed":
+            continue
+        value = data.get(field)
+        if not isinstance(value, str) or not ISO_TIME.fullmatch(value):
+            raise VaultError("Invalid snapshot timestamp")
+        try:
+            parse_note_time(value)
+        except ValueError as exc:
+            raise VaultError("Invalid snapshot timestamp") from exc
+
+    files = data.get("files")
+    if not isinstance(files, list) or not 1 <= len(files) <= 100:
+        raise VaultError("Invalid snapshot file list")
+    seen = set()
+    for i, item in enumerate(files):
+        if not isinstance(item, dict) or set(item) != {"path", "before", "after", "before_sha256", "after_sha256"}:
+            raise VaultError("Invalid snapshot file entry")
+        note = item["path"]
+        if not isinstance(note, str) or "\0" in note or "\\" in note or note in seen:
+            raise VaultError("Invalid or duplicate snapshot note path")
+        path = Path(note)
+        if (path.as_posix() != note or path.anchor or re.match(r"^[A-Za-z]:", note)
+                or any(part.startswith(".") for part in path.parts) or path.suffix.lower() != ".md"):
+            raise VaultError("Invalid snapshot note path")
+        seen.add(note)
+        before, after = item["before_sha256"], item["after_sha256"]
+        if (item["before"] != f"{i}.before" or item["after"] != f"{i}.after"
+                or not isinstance(after, str) or not SNAPSHOT_HASH.fullmatch(after) or before == after
+                or (before is not None and (not isinstance(before, str) or not SNAPSHOT_HASH.fullmatch(before)))):
+            raise VaultError("Invalid snapshot file name or hash")
+    return data
+
+
+def verify_snapshot(directory, manifest):
+    """Check the exact flat layout and every payload, returning sizes with the manifest last."""
+    expected = {item[side]: item[side + "_sha256"] for side in ("after", "before")
+                for item in manifest["files"] if item[side + "_sha256"] is not None}
+    if {p.name for p in directory.iterdir()} != expected.keys() | {"manifest.json"}:
+        raise VaultError("Unexpected or missing snapshot files")
+    sizes = {}
+    for name, digest in expected.items():
+        path = directory / name
+        sizes[name] = _snapshot_stat(path).st_size
+        actual = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(128 * 1024), b""):
+                actual.update(block)
+        if actual.hexdigest() != digest:
+            raise VaultError("Snapshot hash mismatch")
+    sizes["manifest.json"] = _snapshot_stat(directory / "manifest.json").st_size
+    return sizes
 
 
 class Vault:
