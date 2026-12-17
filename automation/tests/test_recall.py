@@ -45,6 +45,23 @@ class RecallTests(Fixture):
         self.assertEqual([c["expected"] for c in cases], ["Machine Inventory", "Decisions", "Ghost Note"])
         self.assertEqual(cases[0]["terms"], ["printer", "model"])
 
+    def test_daily_readers_agree_on_real_numbered_sessions(self):
+        from vaultctl import daily_context
+        _, path = self.daily()
+        note = self.vault.path(path)
+        extra = ("\n## Session examples\n\n### Decisions Made\n- Not a real session.\n"
+                 "\n~~~md\n~~~still-inside\n## Session 77 example\n### Notes Touched\n- [[Ghost]]\n~~~\n")
+        note.write_bytes(note.read_bytes() + extra.encode())
+        before = note.read_bytes()
+        self.assertEqual(len(daily_context(self.vault, path)["sessions"]), 1)
+        self.assertEqual(len(recall.latest_daily(self.vault)["sessions"]), 1)
+        with patch.object(recall, "_today", return_value=dt.date(2026, 9, 6)):
+            report = recall.consolidate_context(self.vault, days=2)
+        self.assertEqual(report["sessions"], 1)
+        self.assertEqual(report["decisions"], [])
+        self.assertEqual(report["unresolved_links"], [])
+        self.assertEqual(note.read_bytes(), before)
+
     def test_eval_ranks_hits_reports_misses_and_stays_read_only(self):
         self.corpus()
         before = self.snapshot()

@@ -6,7 +6,8 @@ import json
 from pathlib import Path
 import re
 
-from vault_core import VaultError, atomic_json, file_lock, iso_normalize, read_text, sha
+from vault_core import VaultError, atomic_json, file_lock, is_daily, iso_normalize, read_text, sha
+from vault_recall import daily_session_blocks
 
 AGENT_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$")
 PLACEHOLDER_VALUE = re.compile(
@@ -316,7 +317,7 @@ def _coverage(vault, provider, session_id):
     return data
 
 
-def _valid_receipt(vault, receipt, provider, session_id):
+def _valid_receipt(vault, receipt, provider, session_id, cache=None):
     if receipt.get("provider") != provider or receipt.get("session_id") != session_id:
         return False
     reason = receipt.get("reason")
@@ -325,13 +326,17 @@ def _valid_receipt(vault, receipt, provider, session_id):
     anchors = receipt.get("anchors", [])
     if receipt.get("disposition") == "trivial":
         return not anchors
-    return (receipt.get("disposition") in ("captured", "already_covered")
-            and isinstance(anchors, list) and bool(anchors) and all(anchor_valid(vault, anchor) for anchor in anchors))
+    if receipt.get("disposition") not in ("captured", "already_covered") or not isinstance(anchors, list) or not anchors:
+        return False
+    capture_id = receipt["id"] if receipt["disposition"] == "captured" else None
+    return all(anchor_valid(vault, anchor, capture_id, cache) for anchor in anchors)
 
 
 def verified_receipts(vault, provider, session_id):
+    # A session with many receipts often points at the same daily. Parse each note once per check.
+    cache = {}
     return [row for row in _coverage(vault, provider, session_id)["receipts"]
-            if _valid_receipt(vault, row, provider, session_id)]
+            if _valid_receipt(vault, row, provider, session_id, cache)]
 
 
 def verified_receipt(vault, provider, session_id, capture_id):
@@ -359,16 +364,32 @@ def acknowledged_receipt(vault, provider, session_id, turn_key):
     return None
 
 
-def anchor_valid(vault, anchor):
+def capture_marker(capture_id):
+    return f"<!-- vault-capture:{capture_id} -->"
+
+
+def anchor_valid(vault, anchor, capture_id=None, cache=None):
+    """Proof is one whole real session, never a substring, example or neighboring section."""
+    if not isinstance(anchor, dict) or not isinstance(anchor.get("path"), str):
+        return False
     try:
-        info = vault.inspect(anchor["path"])
-        text = info["text"] or ""
         fragment = anchor["text"]
-        if not isinstance(fragment, str) or len(fragment) < 24:
+        if not isinstance(fragment, str) or len(fragment) < 24 or sha(fragment.encode()) != anchor["sha256"]:
             return False
-        # Proof is a complete daily session fragment, not an mtime or note name.
-        return "01 - Daily Notes/" in info["path"] and fragment in text and sha(fragment.encode()) == anchor["sha256"]
-    except (KeyError, OSError, VaultError):
+        if capture_id and fragment.splitlines()[1:2] != [capture_marker(capture_id)]:
+            return False
+        path = anchor["path"]
+        cache = {} if cache is None else cache
+        if path not in cache:
+            info = vault.inspect(path)
+            rel = Path(info["path"])
+            if not is_daily(rel) or rel.parts[0] != "01 - Daily Notes":
+                return False
+            dt.date.fromisoformat(rel.stem)
+            cache[path] = {sha(block.encode()) for block in daily_session_blocks(info["text"] or "")}
+        # A later append may have added blank lines to the preceding session.
+        return sha(fragment.rstrip().encode()) in cache[path]
+    except (KeyError, OSError, ValueError, VaultError):
         return False
 
 

@@ -19,7 +19,8 @@ from vault_sources import (acknowledged_receipt, matches_source_prefix, source_k
                            verified_receipt, verified_receipts)
 from vault_capture import apply_proposal, finish_pending_receipt, prepared_source
 from vault_hygiene import hygiene, profile_drift, snapshots
-from vault_recall import consolidate_context, fact_freshness, find_notes, mark_consolidated, recall_eval, session_brief
+from vault_recall import (SESSION_HEADING, consolidate_context, fact_freshness, find_notes, mark_consolidated,
+                          recall_eval, session_brief, unfenced_lines)
 
 
 def load_input(path):
@@ -64,23 +65,10 @@ def daily_context(vault, path):
     problems = validate(text, resolved)
     if problems:
         raise VaultError("Invalid daily note: " + "; ".join(problems))
-    # Fenced examples are not actual session headings.
-    fence = None
-    for number, line in enumerate(text.splitlines(), 1):
-        marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
-        if marker:
-            token = marker.group(1)
-            if fence is None:
-                fence = token
-            elif token[0] == fence[0] and len(token) >= len(fence) and not line.strip()[len(token):].strip():
-                fence = None
-            continue
-        if fence:
-            continue
+    for number, line in unfenced_lines(text):
         if line.startswith("**Open for tomorrow:**"):
             entry["open_next"] = line
-        match = re.match(r"^## Session (\d+)\b", line)
-        if match:
+        if SESSION_HEADING.match(line):
             entry["sessions"].append({"line": number, "heading": line})
     return entry
 
