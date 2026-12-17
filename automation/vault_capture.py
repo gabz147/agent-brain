@@ -11,8 +11,10 @@ import datetime as dt
 import json
 import re
 
-from vault_core import VaultError, append_jsonl, atomic_json, daily_operation, is_daily, model_label, now, read_text, sha
-from vault_sources import anchor_valid, local_stamp, record_receipt, source_ranges, verified_receipt
+from vault_core import (VaultError, append_jsonl, atomic_json, daily_operation, daily_path, ensure_new_daily_sections,
+                        is_daily, model_label, now, read_text, sha)
+from vault_recall import daily_session_blocks, unfenced_lines
+from vault_sources import anchor_valid, capture_marker, local_stamp, record_receipt, source_ranges, verified_receipt
 
 
 def _boundary_digest(capture_id, stamp, units):
@@ -117,13 +119,20 @@ def validate_proposal(vault, proposal, units, provider=None, signer=None):
     if disposition == "trivial" and proposal.get("anchors"):
         raise VaultError("A trivial checkpoint cannot claim daily anchors")
     if disposition == "already_covered":
-        if not proposal.get("anchors"):
+        if not isinstance(proposal.get("anchors"), list) or not proposal["anchors"]:
             raise VaultError("Already-covered requires daily-section anchors")
+        cache = {}
         for anchor in proposal["anchors"]:
-            fragment = anchor.get("text", "")
-            anchor["sha256"] = sha(fragment.encode())
-            if not fragment.startswith("## Session") or len(fragment) < 120 or not anchor_valid(vault, anchor):
+            if not isinstance(anchor, dict) or not isinstance(anchor.get("text"), str):
                 raise VaultError("Existing daily coverage anchor is invalid")
+            fragment = anchor["text"]
+            anchor["sha256"] = sha(fragment.encode())
+            if len(fragment) < 120 or not anchor_valid(vault, anchor, cache=cache):
+                raise VaultError("Existing daily coverage anchor is invalid")
+            try:
+                ensure_new_daily_sections("\n".join(line for _, line in unfenced_lines(fragment)))
+            except VaultError as exc:
+                raise VaultError(f"Existing daily coverage anchor is incomplete: {exc}") from exc
     if disposition == "captured":
         days = proposal.get("days", [])
         if not days:
@@ -178,10 +187,18 @@ def check_decision_edit(edit):
         raise VaultError("Superseding a locked decision needs the owner's words and an interactive vaultctl commit")
 
 
+def _captured_session(vault, path, marker):
+    text = vault.inspect(path)["text"] or ""
+    matches = [part for part in daily_session_blocks(text) if part.splitlines()[1:2] == [marker]]
+    if len(matches) != 1:
+        raise VaultError("Daily capture marker did not identify exactly one session")
+    return matches[0]
+
+
 def apply_proposal(vault, proposal, signer, units, provider, session_id, capture_id, transaction_id=None,
                    tier="transcript", model_source="transcript", covered_at=None):
     validate_proposal(vault, proposal, units, provider, signer)
-    marker = "<!-- vault-capture:" + capture_id + " -->"
+    marker = capture_marker(capture_id)
     operations = copy.deepcopy(proposal.get("operations", []))
     for operation in operations:
         for edit in operation.get("edits", []):
@@ -198,8 +215,10 @@ def apply_proposal(vault, proposal, signer, units, provider, session_id, capture
             operations.append(op)
             daily_paths.append(op["path"])
         else:
-            from vault_core import daily_path
-            daily_paths.append(daily_path(day["day"]))
+            # A quoted marker must not suppress the daily append while allowing unrelated edits.
+            path = daily_path(day["day"])
+            _captured_session(vault, path, marker)
+            daily_paths.append(path)
     result = None
     if proposal["disposition"] == "captured":
         transaction_id = transaction_id or capture_id
@@ -208,13 +227,7 @@ def apply_proposal(vault, proposal, signer, units, provider, session_id, capture
             result = vault.commit(operations or [{"path": daily_paths[0]}], signer, "Capture " + provider + "/" + session_id, transaction_id)
         anchors = []
         for path in daily_paths:
-            text = vault.inspect(path)["text"] or ""
-            blocks = re.split(r"(?=^## Session\b)", text, flags=re.M)
-            block = next((part for part in blocks if marker in part), None)
-            if not block:
-                raise VaultError("Committed daily marker could not be verified")
-            # Later appends may add trailing whitespace to the previous block.
-            block = block.rstrip()
+            block = _captured_session(vault, path, marker)
             anchors.append({"path": path, "text": block, "sha256": sha(block.encode())})
     else:
         anchors = proposal.get("anchors", [])

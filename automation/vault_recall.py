@@ -24,6 +24,7 @@ DEAD_END_HINT = re.compile(r"\b(failed|fails|broke|broken|did not work|didn't wo
 INLINE_CODE = re.compile(r"`[^`\n]*`")
 WIKILINK = re.compile(r"\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]")
 MAX_ITEM = 300
+SESSION_HEADING = re.compile(r"^## Session \d+\b")
 
 
 def _clip(text):
@@ -31,7 +32,7 @@ def _clip(text):
     return text if len(text) <= MAX_ITEM else text[:MAX_ITEM - 1] + "…"
 
 
-def _unfenced_lines(text):
+def unfenced_lines(text):
     """Yield (line_number, line) outside fenced code blocks."""
     fence = None
     for number, line in enumerate(text.splitlines(), 1):
@@ -40,7 +41,7 @@ def _unfenced_lines(text):
             token = marker.group(1)
             if fence is None:
                 fence = token
-            elif token[0] == fence[0] and len(token) >= len(fence):
+            elif token[0] == fence[0] and len(token) >= len(fence) and not line[marker.end():].strip():
                 fence = None
             continue
         if fence is None:
@@ -77,7 +78,7 @@ def _live_notes(vault):
 def load_eval(text):
     """Rows of `| question | expected note | search terms |` from the eval note table."""
     cases = []
-    for _, line in _unfenced_lines(text):
+    for _, line in unfenced_lines(text):
         cells = [c.strip() for c in line.strip().strip("|").split("|")] if line.lstrip().startswith("|") else []
         if len(cells) < 3 or set(cells[0]) <= set("-: ") or cells[0].lower() == "question":
             continue
@@ -91,14 +92,14 @@ def load_eval(text):
 
 
 def has_heading(text, heading):
-    return any(re.fullmatch(r"#{1,6}\s+" + re.escape(heading) + r"\s*", line) for _, line in _unfenced_lines(text))
+    return any(re.fullmatch(r"#{1,6}\s+" + re.escape(heading) + r"\s*", line) for _, line in unfenced_lines(text))
 
 
 def score_note(stem, text, terms):
     """Mirror the contract's retrieval order: filename, then headings/links, then body."""
     name = stem.lower()
     lowered = text.lower()
-    headings = "\n".join(line for _, line in _unfenced_lines(text) if line.startswith("#")).lower()
+    headings = "\n".join(line for _, line in unfenced_lines(text) if line.startswith("#")).lower()
     links = " ".join(WIKILINK.findall(text)).lower()
     score = 0
     for term in terms:
@@ -206,15 +207,29 @@ def record_eval(vault, report):
 
 # ------------------------------------------------------------- consolidation
 
+def daily_session_blocks(text):
+    """Yield complete numbered sessions, preserving internal newlines and ignoring fenced headings."""
+    lines = text.splitlines(keepends=True)
+    start = None
+    for number, line in unfenced_lines(text):
+        if not line.startswith(("# ", "## ")):
+            continue
+        if start is not None:
+            yield "".join(lines[start:number - 1]).rstrip()
+        start = number - 1 if SESSION_HEADING.match(line) else None
+    if start is not None:
+        yield "".join(lines[start:]).rstrip()
+
+
 def daily_sessions(text):
     """Split a daily note into sessions with their `###` sections as item lists."""
     sessions, current, section = [], None, None
-    for _, line in _unfenced_lines(text):
-        if line.startswith("## Session"):
+    for _, line in unfenced_lines(text):
+        if SESSION_HEADING.match(line):
             current = {"heading": line.strip(), "sections": {}}
             sessions.append(current)
             section = None
-        elif line.startswith("## "):
+        elif line.startswith(("# ", "## ")):
             current = section = None
         elif current is not None and line.startswith("### "):
             section = line[4:].strip()
@@ -340,7 +355,7 @@ HANDOFF_LIMIT = 3000  # the cap the handoff skill, template and Contract state
 
 def handoff_report(rel, text, report):
     """Measurement only: a handoff older than its note, oversized, or under a nonstandard heading."""
-    lines = [line for _, line in _unfenced_lines(text)]
+    lines = [line for _, line in unfenced_lines(text)]
     start = next((i for i, line in enumerate(lines) if line.startswith("## Handoff")), None)
     if start is None:
         return
@@ -367,7 +382,7 @@ def fact_freshness(vault, max_age_days=90):
             continue  # Daily history is dated by construction.
         text = read_text(path)
         markers = 0
-        for number, line in _unfenced_lines(text):
+        for number, line in unfenced_lines(text):
             # Inline code shows the convention; it is not a dated fact.
             for match in AS_OF.finditer(INLINE_CODE.sub("", line)):
                 markers += 1
@@ -415,10 +430,10 @@ def latest_daily(vault):
         return None
     path = max(dailies, key=lambda p: p.stem)  # stems are ISO dates; month folders sort by month, not year
     open_line, sessions = None, []
-    for _, line in _unfenced_lines(read_text(path)):
+    for _, line in unfenced_lines(read_text(path)):
         if line.startswith("**Open for tomorrow:**"):
             open_line = line[len("**Open for tomorrow:**"):].strip()
-        elif re.match(r"^## Session \d+\b", line):
+        elif SESSION_HEADING.match(line):
             sessions.append(line[3:].strip())
     return {"day": path.stem, "open": open_line, "sessions": sessions}
 

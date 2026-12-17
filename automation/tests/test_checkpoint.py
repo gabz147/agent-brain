@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 from test_vault import Fixture, HEADER
+import vault_capture as capture
 import vault_core as core
 import vault_hooks as hooks
 import vault_sources as sources
@@ -483,3 +484,86 @@ class RecoveryTests(CheckpointFixture):
         self.assertEqual(json.loads(self.coverage.read_bytes())["receipts"], [result])
         self.assertEqual(json.loads(self.ack.read_bytes())["receipt_id"], result["id"])
         self.assertEqual((self.vault.path(topic).read_bytes(), daily.read_bytes()), (topic_bytes, restored))
+
+
+class DailyAnchorTests(CheckpointFixture):
+    def setUp(self):
+        super().setUp()
+        _, self.path = self.daily()
+        self.daily_file = self.vault.path(self.path)
+        text = core.read_text(self.daily_file)
+        self.session_text = text[text.index("## Session "):].rstrip()
+        self.covered_args = self.base_args + self.session + ["--model", "gpt-6"]
+
+    def covered(self, anchor):
+        source = self.base / "covered.json"
+        source.write_text(json.dumps({"disposition": "already_covered", "reason": "Recorded earlier.",
+                                      "anchors": [anchor]}), encoding="utf-8")
+        return main(self.covered_args + ["--input", str(source)])
+
+    def test_complete_crlf_anchor_survives_a_later_append(self):
+        before = self.daily_file.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        self.daily_file.write_bytes(before)
+        session = self.session_text.replace("\r\n", "\n").replace("\n", "\r\n")
+        first = self.covered({"path": self.path, "text": session})
+        self.assertEqual(self.daily_file.read_bytes(), before)
+        self.daily(marker="<!-- vault-capture:two -->", topic="Next session")
+        self.assertEqual(sources.verified_receipts(self.vault, "codex", "session-1"), [first])
+
+    def test_partial_combined_or_fenced_sessions_do_not_count(self):
+        self.daily(marker="<!-- vault-capture:two -->", topic="Next session")
+        text = core.read_text(self.daily_file)
+        whole_pair = text[text.index("## Session "):].rstrip()
+        fenced = self.session_text.replace("Session 1", "Session 77")
+        self.daily_file.write_bytes((text + "\n## Examples\n\n~~~md\n" + fenced + "\n~~~\n").encode())
+        for label, fragment in (("prefix", self.session_text[:-10]), ("two sessions", whole_pair), ("example", fenced)):
+            with self.subTest(label=label), self.assertRaisesRegex(core.VaultError, "anchor"):
+                self.covered({"path": self.path, "text": fragment})
+        self.assertFalse(self.coverage.exists())
+        self.assertFalse(self.ack.exists())
+
+    def test_only_real_dated_daily_notes_can_supply_anchors(self):
+        for name in ("01 - Daily Notes/Notes.md", "01 - Daily Notes/2026-02-30.md",
+                     "02 - Example Project/01 - Daily Notes/2026-09-05.md"):
+            target = self.vault.path(name)
+            target.parent.mkdir(exist_ok=True, parents=True)
+            target.write_bytes(self.daily_file.read_bytes())
+            with self.subTest(name=name), self.assertRaisesRegex(core.VaultError, "anchor"):
+                self.covered({"path": name, "text": self.session_text})
+        self.assertFalse(self.coverage.exists())
+
+    def test_substituting_another_real_anchor_invalidates_capture(self):
+        args = self.base_args + self.session + ["--transcript", str(self.transcript())]
+        main(args + self.capture)
+        state = json.loads(self.coverage.read_bytes())
+        state["receipts"][0]["anchors"] = [{"path": self.path, "text": self.session_text,
+                                            "sha256": core.sha(self.session_text.encode())}]
+        core.atomic_json(self.coverage, state)
+        self.assertEqual(sources.verified_receipts(self.vault, "codex", "session-1"), [])
+        with self.assertRaisesRegex(core.VaultError, "no longer verifies"):
+            main(args + self.capture)
+
+    def test_example_marker_cannot_allow_partial_topic_writes(self):
+        self.daily_file.write_bytes(self.daily_file.read_bytes() + b"\n## Example\n~~~\n<!-- vault-capture:decoy -->\n~~~\n")
+        path = "00 - Inbox/Not yet.md"
+        proposal = {"disposition": "captured", "reason": "Check daily before writes",
+                    "evidence": [{"kind": "attested", "agent": "codex", "model": "gpt-6"}],
+                    "days": [{"day": "2026-09-05", "time": "4:30 PM", "topic": "Work",
+                              "sections": {"What Got Done": ["Changed the topic."]}}],
+                    "operations": [{"path": path, "expected_sha256": None, "content": HEADER + "\n# Work\n"}]}
+        with self.assertRaisesRegex(core.VaultError, "marker"):
+            capture.apply_proposal(self.vault, proposal, "gpt-6", [], "codex", "session-1", "decoy",
+                                   tier="attested", model_source="self-report")
+        self.assertFalse(self.vault.path(path).exists())
+        self.assertFalse(self.coverage.exists())
+
+    def test_one_daily_is_read_once_per_batch_verification(self):
+        args = self.covered_args + ["--day", "2026-09-05"] + self.capture
+        first = main(args)
+        second = main(args + ["--reason", "Follow-up review"])
+        with mock.patch.object(self.vault, "inspect", wraps=self.vault.inspect) as inspect:
+            self.assertEqual(sources.verified_receipts(self.vault, "codex", "session-1"), [first, second])
+        inspect.assert_called_once_with(self.path)
+        # No persistent cache: a later verification sees a changed note.
+        self.daily_file.write_bytes(self.daily_file.read_bytes().replace(b"Checked the working change.", b"Changed."))
+        self.assertEqual(sources.verified_receipts(self.vault, "codex", "session-1"), [])
