@@ -84,7 +84,7 @@ class PruneTests(SnapshotFixture):
             "empty-files": {"files": []}, "missing-hashes": {"files": [{"path": "note.md"}]},
             "null-item": {"files": [None]}, "bad-status": {"status": []},
             "not-a-note": {"files": [{"path": ["bad"]}]},
-            "invalid-completed": {"completed_at": 123},
+            "invalid-completed": {"completed_at": 123}, "blank-signer": {"signer": ""}, "blank-reason": {"reason": "  "},
         }.items():
             self.write(name)
             self.change(name, **fields)
@@ -214,6 +214,32 @@ class PruneTests(SnapshotFixture):
         self.assertEqual(report["removable"], 0)
         self.assertEqual(len(report["unverified"]), 5)
 
+    def test_a_keeper_damaged_after_inventory_cannot_displace_the_last_good_copy(self):
+        old = self.write("a", "one.md")
+        latest = self.write("b", "one.md")
+        unrelated = self.write("c", "other.md")
+        self.write("d", "other.md")
+        scan = hygiene.snapshot_rows
+
+        def damage_keeper(vault):
+            rows = scan(vault)
+            (latest / "0.after").write_bytes(b"damaged")
+            return rows
+
+        with patch.object(hygiene, "snapshot_rows", damage_keeper):
+            result = hygiene.snapshots(self.vault, prune=True, apply=True)
+        self.assertTrue(old.is_dir())
+        self.assertFalse(unrelated.exists())
+        self.assertEqual((result["outcome"], result["removed"]), ("needs_review", 1))
+        self.assertEqual(result["changed_protected"], ["b"])
+        self.assertEqual(result["failed"][0]["id"], "a")
+
+    def test_retention_starts_at_completion_not_preparation(self):
+        self.write("a")
+        self.change("a", completed_at=(core.now() - dt.timedelta(days=2)).isoformat())
+        self.write("b", when=(core.now() - dt.timedelta(days=1)).isoformat())
+        self.assertEqual(hygiene.snapshots(self.vault, prune=True, keep_days=30)["removable"], 0)
+
     def test_extra_file_after_scan_preserves_the_original_transaction(self):
         changed = self.write("a")
         self.write("b")
@@ -260,6 +286,26 @@ class PruneTests(SnapshotFixture):
         self.assertEqual((result["outcome"], result["removed"], result["log_error"]),
                          ("needs_review", 1, "OSError"))
         self.assertFalse((self.backups / "a").exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permits non-UTF-8 filename bytes")
+    def test_unknown_filename_bytes_cannot_break_the_cleanup_receipt(self):
+        self.write("a")
+        self.write("b")
+        unknown = os.fsencode(self.backups) + b"/legacy-\xff"
+        os.mkdir(unknown)
+        report = self.cli("snapshots", "--prune", "--apply")
+        self.assertEqual((report["removed"], report["remaining"]), (1, 2))
+        self.assertTrue(os.path.isdir(unknown))
+        self.assertTrue(report["unverified"][0]["id"].startswith("legacy-"))
+
+    def test_multibyte_character_across_checksum_blocks_is_valid(self):
+        path = self.vault.root / "note.md"
+        original = b"a" * (128 * 1024 - 1) + "€".encode("utf-8")
+        path.write_bytes(original)
+        self.write("edit")
+        result = self.vault.restore_points("note.md")
+        self.assertEqual(result["unavailable"], [])
+        self.assertEqual(result["versions"][0]["sha256"], core.sha(original))
 
     def test_linked_directory_or_member_is_kept_without_following_it(self):
         linked = self.write("a")
@@ -316,6 +362,20 @@ class RecoveryTests(SnapshotFixture):
         self.assertEqual(self.cli("resume", "crash")["status"], "committed")
         self.assertEqual(second.read_bytes(), (transaction / "1.after").read_bytes())
         self.assertEqual(self.vault.unfinished(), [])
+
+    def test_late_resume_is_the_newest_recovery_point(self):
+        self.write("initial", "one.md", "two.md", when="2017-01-01T00:00:00Z")
+        notes = {n: (self.vault.root / n).read_bytes() for n in ("one.md", "two.md")}
+        transaction = self.prepare_crash("one.md")
+        self.change("crash", time="2018-01-01T00:00:00Z")
+        self.write("intervening", *notes, when="2020-01-01T00:00:00Z")
+        for name, before in notes.items():
+            (self.vault.root / name).write_bytes(before)
+        self.vault.resume("crash")
+        self.assertEqual(self.vault.restore_points("one.md")["versions"][0]["transaction_id"], "crash")
+        hygiene.snapshots(self.vault, prune=True, apply=True)
+        self.assertTrue(transaction.is_dir())
+        self.assertEqual((transaction / "0.after").read_bytes(), (self.vault.root / "one.md").read_bytes())
 
     def test_late_error_after_replace_is_not_proof_that_nothing_was_written(self):
         note = self.vault.root / "one.md"
@@ -530,6 +590,26 @@ class RestoreLookupTests(SnapshotFixture):
         self.cli(*args, status=1)
         self.cli("restore", "create", "note.md", "--image", "after", "--expected-sha256", core.sha(original), status=1)
         self.assertEqual(path.read_bytes(), original)
+
+    def test_recovery_over_unreadable_bytes_saves_them_but_never_offers_them_as_text(self):
+        self.write("initial")
+        note = self.vault.root / "note.md"
+        original = note.read_bytes()
+        self.write("edited")
+        damaged = b"truncated UTF-8: \xe2\x82"
+        note.write_bytes(damaged)
+        report = self.cli("snapshots", "--note", "note.md")
+        self.assertEqual(report["current_sha256"], core.sha(damaged))
+        result = self.cli("restore", "edited", "note.md", "--expected-sha256", report["current_sha256"])
+        self.assertEqual(note.read_bytes(), original)
+        saved = self.backups / result["transaction_id"] / "0.before"
+        self.assertEqual(saved.read_bytes(), damaged)
+        lookup = self.vault.restore_points("note.md")
+        self.assertEqual(lookup["unavailable"][0]["transaction_id"], result["transaction_id"])
+        self.assertIn("UTF-8", lookup["unavailable"][0]["reason"])
+        hygiene.snapshots(self.vault, prune=True, apply=True)
+        self.assertEqual(saved.read_bytes(), damaged)
+        self.assertTrue((self.backups / "edited" / "0.before").is_file())
 
     def test_missing_target_can_restore_exact_previous_bytes(self):
         path = self.vault.root / "note.md"

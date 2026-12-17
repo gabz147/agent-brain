@@ -240,7 +240,8 @@ class CommitTests(Fixture):
         for name in ("tx-0", "tx-1", "tx-2", "tx-two"):
             manifest = self.vault.backups / name / "manifest.json"
             data = json.loads(manifest.read_text(encoding="utf-8"))
-            data["time"] = "2026-01-01T00:00:00+00:00"
+            # Age both clocks: an older preparation can have completed on a recent resume.
+            data["time"] = data["completed_at"] = "2026-01-01T00:00:00+00:00"
             if name == "tx-0":
                 data["status"] = "interrupted"
             manifest.write_text(json.dumps(data), encoding="utf-8")

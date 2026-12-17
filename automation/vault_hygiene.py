@@ -10,7 +10,7 @@ import re
 
 from vault_core import (DEFAULT_VAULT, HERE, SCHEMA, VaultError, append_jsonl, atomic_json, file_lock,
                         MONTHS, format_note_time, frontmatter, is_daily, now, parse_note_time, read_text, sha,
-                        snapshot_manifest, validate, verify_snapshot)
+                        snapshot_manifest, snapshot_time, validate, verify_snapshot)
 
 FOLDER_PROJECTS = SCHEMA["folder_projects"]
 PRIORITY_LINE = 300  # characters an Active Priorities item may take, without its bullet
@@ -182,14 +182,18 @@ def _snapshot_row(vault, directory):
     try:
         manifest = snapshot_manifest(vault, directory.name)
         created = parse_note_time(manifest["time"])
-        completed = parse_note_time(manifest.get("completed_at", manifest["time"]))
-        if completed < created or completed > now():
+        effective = parse_note_time(snapshot_time(manifest))
+        if effective < created or effective > now():
             raise VaultError("Inconsistent or future snapshot timestamp")
-        row.update(at=created.timestamp(), date=created.astimezone().date().isoformat(), status=manifest["status"])
+        row.update(at=effective.timestamp(), date=effective.astimezone().date().isoformat(), status=manifest["status"])
+        if not manifest["signer"].strip() or not manifest["reason"].strip():
+            raise VaultError("Missing snapshot signer or reason")
         sizes = verify_snapshot(directory, manifest)
         row.update(notes=[f["path"] for f in manifest["files"]], bytes=sum(sizes.values()),
                    manifest=manifest, sizes=sizes)
     except (OSError, VaultError, OverflowError, ValueError) as exc:
+        # A legacy non-UTF-8 folder name must not break JSON output after cleanup.
+        row["id"] = directory.name.encode("utf-8", "backslashreplace").decode("utf-8")
         row["issue"] = str(exc) if isinstance(exc, VaultError) else type(exc).__name__
     return row
 
@@ -223,7 +227,8 @@ def _prune_plan(rows, cutoff):
     extra = set(restore.values()) - protected
     retained = protected | extra
     removable = [r for r in committed if r["at"] < cutoff and r["id"] not in retained]
-    return removable, len(protected), len(extra)
+    keepers = [r for r in committed if r["id"] in retained]
+    return removable, keepers, len(protected), len(extra)
 
 
 def snapshots(vault, prune=False, keep_days=30, apply=False):
@@ -242,21 +247,30 @@ def snapshots(vault, prune=False, keep_days=30, apply=False):
                   "unverified": [{"id": r["id"], "reason": r["issue"]} for r in rows if "issue" in r]}
         if not prune:
             return report
-        removable, newest, extra = _prune_plan(rows, now().timestamp() - keep_days * 86400)
+        removable, keepers, newest, extra = _prune_plan(rows, now().timestamp() - keep_days * 86400)
         report.update(outcome="preview", keep_days=keep_days, removable=len(removable),
                       removable_megabytes=round(sum(r["bytes"] for r in removable) / 1e6, 1),
                       kept_as_newest_for_a_note=newest, kept_as_last_restore=extra)
         if apply:
-            _apply_prune(vault, removable, report)
+            _apply_prune(vault, removable, keepers, report)
         return report
 
 
-def _apply_prune(vault, removable, report):
+def _apply_prune(vault, removable, keepers, report):
+    # A disk error or external edit can invalidate a keeper after inventory. Verify each
+    # relevant keeper once; don't discard any fallback transaction sharing an affected note.
+    targets = {note for row in removable for note in row["notes"]}
+    changed = [row for row in keepers if not targets.isdisjoint(row["notes"]) and _snapshot_row(vault, row["path"]) != row]
+    blocked = {note for row in changed for note in row["notes"]}
+    if changed:
+        report["changed_protected"] = [row["id"] for row in changed]
     removed = removed_bytes = 0
     failed = []
     for row in removable:
         directory = row["path"]
         try:
+            if not blocked.isdisjoint(row["notes"]):
+                raise VaultError("A protected recovery point changed during pruning")
             if _snapshot_row(vault, directory) != row:
                 raise VaultError("Snapshot changed during pruning")
             # Never recursively remove a transaction: a new, unrelated file must survive.

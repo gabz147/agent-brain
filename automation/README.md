@@ -53,9 +53,9 @@ Upgrading from a release with the drain: the installer removes the retired Sessi
 
 `brain snapshots` inventories local backups. Preview with `brain snapshots --prune --keep-days 30`; add `--apply` only after review. Apply checks again under the writer lock, so its plan can differ from the preview. Use the same private state directory for all writers.
 
-Only older, committed transactions for this vault with a recognized manifest, an exact file list and matching hashes qualify. Each note keeps its newest verified transaction and its latest restorable before-image, even after deletion and recreation. Multi-note transactions stay together. Unfinished and abandoned attempts stay put. Review `unverified` separately: an unknown, linked, damaged or foreign folder is neither a deletion candidate nor evidence that another backup is disposable. Size totals exclude unverified data.
+Only older, committed transactions for this vault with a recognized manifest, an exact file list and matching hashes qualify. Retention starts when the transaction finishes, including after a delayed resume. Each note keeps its newest verified transaction and its latest restorable before-image, even after deletion and recreation. Multi-note transactions stay together. Unfinished and abandoned attempts stay put. Review `unverified` separately: an unknown, linked, damaged or foreign folder is neither a deletion candidate nor evidence that another backup is disposable. Size totals exclude unverified data.
 
-`removable` is a plan. On apply, `removed` counts whole folders removed, `removed_bytes` counts successful file removals (including partial cleanup), and `remaining` is the final inventory count. A cleanup or logging failure returns `needs_review` (CLI exit 2). Inspect `failed` before retrying; a partial folder will be retained as unverified. A local snapshot is not a substitute for a separate backup.
+`removable` is a plan. On apply, `removed` counts whole folders removed, `removed_bytes` counts successful file removals (including partial cleanup), and `remaining` is the final inventory count. A cleanup or logging failure returns `needs_review` (CLI exit 2). Inspect `failed` before retrying; a partial folder will be retained as unverified. If a protected copy changes during cleanup, the report names it under `changed_protected` and retains affected fallback copies. A local snapshot is not a substitute for a separate backup.
 
 ## Interrupted writes
 
@@ -69,7 +69,7 @@ Start with `brain snapshots --note "Project/Plan.md"`. This read-only lookup lis
 
 Confirm the note and version before restoring. Replace `TX` with its `transaction_id` and `HASH` with the returned `current_sha256`.
 
-- Existing note: `brain restore TX "Project/Plan.md" --expected-sha256 HASH` saves the current bytes and restores the bytes from **before** the selected change. A later edit blocks the restore.
+- Existing note: `brain restore TX "Project/Plan.md" --expected-sha256 HASH` saves the current bytes and restores the bytes from **before** the selected change. A later edit blocks the restore. If the current file is unreadable as UTF-8, its raw bytes are preserved for manual recovery and never offered as a usable text version.
 - Missing note: `brain restore TX "Project/Plan.md" --expect-missing --image after` recreates the **result** of a committed change. This works even for the note's first creation. Use `--image before` for the prior version, when listed. Neither command replaces a file that reappears.
 
 `--image` defaults to `before`. `after` is only available for missing notes. On POSIX systems, safe recreation requires a filesystem that supports hard links; otherwise the operation fails rather than risk an overwrite.
