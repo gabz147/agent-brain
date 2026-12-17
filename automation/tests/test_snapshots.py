@@ -279,5 +279,207 @@ class PruneTests(SnapshotFixture):
         self.assertTrue(outside.is_file())
 
 
+class RecoveryTests(SnapshotFixture):
+    def prepare_crash(self, stop_at="two.md"):
+        """Bypass normal exception handling, as if the process disappeared mid-commit."""
+        operations = [{"path": note, "expected_sha256": self.vault.inspect(note)["sha256"],
+                       "content": HEADER + "new " + note} for note in ("one.md", "two.md")]
+        write = core.atomic_bytes
+
+        def stop(path, data):
+            if path == self.vault.root / stop_at:
+                raise KeyboardInterrupt
+            return write(path, data)
+
+        with patch.object(core, "atomic_bytes", stop), self.assertRaises(KeyboardInterrupt):
+            self.vault.commit(operations, "astra", "edit", "crash")
+        self.assertEqual(self.vault.unfinished()[0]["status"], "prepared")
+        return self.backups / "crash"
+
+    def test_crash_then_external_edit_cannot_abandon_or_replace_a_snapshot(self):
+        transaction = self.prepare_crash()
+        first = self.vault.root / "one.md"
+        second = self.vault.root / "two.md"
+        applied = first.read_bytes()
+        first.write_bytes(b"later edit")
+        with self.assertRaises(core.Conflict):
+            self.vault.resume("crash")
+        self.assertEqual(self.vault.unfinished()[0]["status"], "interrupted")
+        with self.assertRaises(core.Conflict):
+            self.vault.commit([{"path": "other.md", "content": HEADER + "unrelated"}], "astra", "edit", "crash")
+        self.assertEqual(first.read_bytes(), b"later edit")
+        self.assertFalse(second.exists())
+        self.assertFalse((self.vault.root / "other.md").exists())
+        self.assertEqual((transaction / "0.after").read_bytes(), applied)
+        self.assertEqual(hygiene.snapshots(self.vault, prune=True, apply=True)["unfinished"], ["crash"])
+        first.write_bytes(applied)  # simulate the user reconciling that note
+        self.assertEqual(self.cli("resume", "crash")["status"], "committed")
+        self.assertEqual(second.read_bytes(), (transaction / "1.after").read_bytes())
+        self.assertEqual(self.vault.unfinished(), [])
+
+    def test_late_error_after_replace_is_not_proof_that_nothing_was_written(self):
+        note = self.vault.root / "one.md"
+        write = core.atomic_bytes
+
+        def late_error(path, data):
+            write(path, data)
+            if path == note:
+                path.write_bytes(b"changed again")
+                raise OSError("verification failed")
+
+        with patch.object(core, "atomic_bytes", late_error), self.assertRaises(core.VaultError):
+            self.vault.commit([{"path": "one.md", "content": HEADER + "prepared"}], "astra", "edit", "late")
+        self.assertEqual(self.vault.unfinished()[0]["status"], "interrupted")
+        self.assertEqual(note.read_bytes(), b"changed again")
+
+    def test_resume_checks_all_payloads_before_writing_any_note(self):
+        transaction = self.prepare_crash("one.md")
+        damaged = transaction / "1.after"
+        saved = damaged.read_bytes()
+        damaged.write_bytes(b"incomplete")
+        with self.assertRaises(core.VaultError):
+            self.vault.resume("crash")
+        self.assertEqual(list(self.vault.root.iterdir()), [])
+        report = hygiene.hygiene(self.vault, check_parity=False)
+        issues = [i["problem"] for i in report["issues"] if i["path"] == "snapshots"]
+        self.assertIn("hash mismatch", issues[0])
+        self.assertNotIn("run vaultctl.py resume", issues[0])
+        damaged.write_bytes(saved)
+        # A crash can leave an unrelated temporary file. Resume doesn't need to remove it.
+        leftover = transaction / "manifest.json.staging.tmp"
+        leftover.write_bytes(b"leftover")
+        self.assertEqual(self.vault.resume("crash")["status"], "committed")
+        self.assertEqual(leftover.read_bytes(), b"leftover")
+
+    def test_valid_recovery_includes_before_images_and_they_remain_restorable(self):
+        self.write("before", "one.md", "two.md")
+        original = (self.vault.root / "one.md").read_bytes()
+        transaction = self.prepare_crash("one.md")
+        (transaction / "0.before").write_bytes(b"corrupt")
+        with self.assertRaises(core.VaultError):
+            self.vault.resume("crash")
+        self.assertEqual((self.vault.root / "one.md").read_bytes(), original)
+        (transaction / "0.before").write_bytes(original)
+        self.vault.resume("crash")
+        current = self.vault.inspect("one.md")
+        # The requested before-image is still usable after independent damage elsewhere.
+        (transaction / "1.after").unlink()
+        self.vault.restore("crash", "one.md", current["sha256"])
+        self.assertEqual((self.vault.root / "one.md").read_bytes(), original)
+
+    def test_preexisting_unowned_folder_is_not_reused_or_erased(self):
+        collision = self.backups / "occupied"
+        collision.mkdir(parents=True)
+        (collision / "0.after").write_bytes(b"not ours")
+        before = self.files()
+        for content in ("bad note", HEADER + "valid note"):
+            with self.assertRaises(core.VaultError):
+                self.vault.commit([{"path": "one.md", "content": content}], "astra", "edit", "occupied")
+            self.assertEqual(self.files(), before)
+            self.assertFalse((self.vault.root / "one.md").exists())
+
+    def test_abandoned_transaction_reuse_checks_identity_and_preserves_original(self):
+        directory = self.write("again")
+        self.change("again", status="abandoned")
+        before = self.files()
+        operation = [{"path": "other.md", "content": HEADER + "valid note"}]
+        with self.assertRaises(core.VaultError):
+            self.vault.commit(operation, "astra", "different", "again")
+        self.assertEqual(self.files(), before)
+        with self.assertRaises(core.VaultError):
+            self.vault.commit([{"path": "other.md", "content": "invalid"}], "astra", "edit", "again")
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.vault.commit(operation, "astra", "edit", "again")["status"], "committed")
+        self.assertTrue(directory.is_dir())
+        archived, = self.backups.glob(".abandoned-*")
+        for rel, data in before.items():
+            self.assertEqual((archived / rel.name).read_bytes(), data)
+
+    def test_foreign_and_malformed_manifests_cannot_be_resumed_or_replaced(self):
+        self.write("foreign")
+        self.change("foreign", root=str(self.base / "Other"))
+        with self.assertRaises(core.VaultError):
+            self.vault.resume("foreign")
+        self.change("foreign", status="abandoned")
+        before = self.files()
+        with self.assertRaises(core.VaultError):
+            self.vault.commit([{"path": "other.md", "content": HEADER + "other"}], "astra", "edit", "foreign")
+        self.assertEqual(self.files(), before)
+        self.write("invalid").joinpath("manifest.json").write_text("[]", encoding="utf-8")
+        self.assertEqual(self.vault.unfinished(), [])
+        with self.assertRaises(core.VaultError):
+            self.vault.resume("invalid")
+
+    def test_fresh_commit_verifies_saved_bytes_before_replacing_a_note(self):
+        self.write("before")
+        original = (self.vault.root / "note.md").read_bytes()
+        write = core.atomic_bytes
+
+        def corrupt_snapshot(path, data):
+            write(path, b"truncated" if path.name == "0.before" else data)
+
+        with patch.object(core, "atomic_bytes", corrupt_snapshot), self.assertRaises(core.VaultError):
+            self.write("after")
+        self.assertEqual((self.vault.root / "note.md").read_bytes(), original)
+        self.assertFalse((self.backups / "after").exists())
+
+    def test_failed_republication_returns_the_old_attempt_to_its_original_name(self):
+        existing = self.write("replace")
+        self.change("replace", status="abandoned")
+        before = self.files()
+        rename = Path.rename
+
+        def fail_stage(path, destination):
+            if path.name == "snapshot" and destination == existing:
+                raise PermissionError("busy")
+            return rename(path, destination)
+
+        with patch.object(Path, "rename", fail_stage), self.assertRaises(PermissionError):
+            self.vault.commit([{"path": "other.md", "content": HEADER + "replacement"}], "astra", "edit", "replace")
+        self.assertEqual(self.files(), before)
+        self.assertFalse((self.vault.root / "other.md").exists())
+
+    def test_failed_status_update_is_resumable_without_duplicate_appends(self):
+        self.write("initial")
+        saved = core.atomic_json
+
+        def fail_finalization(path, data):
+            if data["status"] != "prepared":
+                raise OSError("disk full")
+            saved(path, data)
+
+        operation = {"path": "note.md", "expected_sha256": self.vault.inspect("note.md")["sha256"], "append": "APPEND"}
+        with patch.object(core, "atomic_json", fail_finalization), self.assertRaisesRegex(core.VaultError, "resume final"):
+            self.vault.commit([operation], "astra", "edit", "final")
+        self.assertEqual(self.vault.unfinished()[0]["status"], "prepared")
+        self.assertEqual(self.cli("resume", "final")["status"], "committed")
+        self.assertEqual(self.vault.inspect("note.md")["text"].count("APPEND"), 1)
+        self.assertEqual(self.vault.unfinished(), [])
+
+    def test_malformed_local_pending_record_triggers_review_instead_of_a_false_clean_report(self):
+        self.prepare_crash("one.md")
+        self.change("crash", files=[None])
+        report = hygiene.hygiene(self.vault, check_parity=False)
+        snapshot_issues = [issue["problem"] for issue in report["issues"] if issue["path"] == "snapshots"]
+        self.assertEqual(len(snapshot_issues), 1)
+        self.assertIn("review saved files", snapshot_issues[0])
+        self.assertNotIn("run vaultctl.py resume", snapshot_issues[0])
+        with self.assertRaises(core.VaultError):
+            self.vault.resume("crash")
+        self.assertFalse((self.vault.root / "one.md").exists())
+
+    def test_resume_will_not_follow_a_redirected_target(self):
+        self.prepare_crash("one.md")
+        redirected = self.vault.root / "elsewhere.md"
+        try:
+            (self.vault.root / "one.md").symlink_to(redirected)
+        except OSError as exc:
+            self.skipTest(f"Cannot create links on this filesystem: {exc}")
+        with self.assertRaises(core.Conflict):
+            self.vault.resume("crash")
+        self.assertFalse(redirected.exists())
+        self.assertFalse((self.vault.root / "two.md").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

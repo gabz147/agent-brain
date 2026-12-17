@@ -57,6 +57,14 @@ Only older, committed transactions for this vault with a recognized manifest, an
 
 `removable` is a plan. On apply, `removed` counts whole folders removed, `removed_bytes` counts successful file removals (including partial cleanup), and `remaining` is the final inventory count. A cleanup or logging failure returns `needs_review` (CLI exit 2). Inspect `failed` before retrying; a partial folder will be retained as unverified. A local snapshot is not a substitute for a separate backup.
 
+## Interrupted writes
+
+After a crash, `brain snapshots` and `brain hygiene` list unfinished transactions. A `prepared` transaction can already have changed some notes. Review conflicting edits first. `brain resume <transaction-id>` verifies the saved files before writing, skips notes already at the intended version, and refuses to overwrite later changes. If hygiene says to review the saved files, preserve that folder and check your independent backup before retrying.
+
+To restore **one** note, use `brain inspect --hash <note>` and then `brain restore <transaction-id> <note> --expected-sha256 <current-hash>`. A valid before-image can still be read if a different payload was damaged. Restore snapshots the current bytes and never deletes a newly created note.
+
+A rejected first attempt can be rebuilt under the same transaction id, signer and reason. The old attempt is preserved in a private `.abandoned-*` folder. These and any `.prepare-*` staging folders left by a hard stop are excluded from cleanup; inspect them manually.
+
 ## Private runtime files
 
 Keep `state-v2/`, any legacy queue/spool files and journals, logs, toggles, lock files, and snapshots out of public source control. The repository ignores the default in-checkout state locations. Custom directories must also be private.

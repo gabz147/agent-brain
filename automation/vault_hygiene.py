@@ -492,8 +492,12 @@ def hygiene(vault, fix=False, check_parity=True, home=None):
                 report["issues"].append({"path": priority, "problem": f"{aged} actionable items need aging to Review"})
     # A commit that wrote only some of its notes is a real inconsistency, so it blocks the stamp until resumed.
     for row in vault.unfinished():
-        report["issues"].append({"path": "snapshots", "problem": f"Unfinished vault transaction {row['transaction_id']} ({row['status']}, "
-                                 f"{len(row['notes'])} notes): run vaultctl.py resume {row['transaction_id']}"})
+        txid, status = row["transaction_id"], row["status"]
+        if row.get("problem"):
+            detail = f"({status}): review saved files: {row['problem']}"
+        else:
+            detail = f"({status}, {len(row['notes'])} notes): run vaultctl.py resume {txid}"
+        report["issues"].append({"path": "snapshots", "problem": f"Unfinished vault transaction {txid} {detail}"})
     if check_parity:
         report["issues"].extend({"path": "boot/skills", "problem": problem} for problem in parity(home or Path.home()))
         try:
