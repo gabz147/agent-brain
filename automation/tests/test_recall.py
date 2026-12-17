@@ -45,6 +45,36 @@ class RecallTests(Fixture):
         self.assertEqual([c["expected"] for c in cases], ["Machine Inventory", "Decisions", "Ghost Note"])
         self.assertEqual(cases[0]["terms"], ["printer", "model"])
 
+    def test_eval_keeps_pipes_in_wikilinks_and_escaped_cells(self):
+        cases = recall.load_eval(r"| One \| two | [[Plans/Work.md#Next\|to do]] | first, second |" + "\n"
+                                 "| Plain alias | [[Work|project]] | third |")
+        self.assertEqual(cases, [{"question": "One | two", "expected": "Plans/Work.md", "heading": "Next",
+                                  "terms": ["first", "second"]},
+                                 {"question": "Plain alias", "expected": "Work", "heading": None, "terms": ["third"]}])
+
+    def test_eval_does_not_borrow_a_heading_from_another_note_with_the_same_name(self):
+        self.write("A/Plan.md", "\n# Plan\n\n## Signoff\n- quartz\n")
+        self.write("B/Plan.md", "\n# Plan\n\n## Quartz\n- quartz quartz\n")
+        self.write(recall.EVAL_NOTE, "\n# Recall Eval\n\n"
+                   "| Who signs? | [[Plan#Signoff]] | quartz |\n"
+                   "| In B? | [[B/Plan.md#Signoff]] | quartz |\n"
+                   "| Which path? | [[B/Plan]] | quartz |\n")
+        before = self.snapshot()
+        report = recall.recall_eval(self.vault, top_k=1)
+        self.assertEqual(report["found"], 1)
+        misses = {miss["question"]: miss for miss in report["misses"]}
+        self.assertEqual(misses["Who signs?"]["rank"], 2)
+        self.assertFalse(misses["Who signs?"]["missing_heading"])
+        self.assertFalse(misses["In B?"]["missing_note"])
+        self.assertTrue(misses["In B?"]["missing_heading"])
+        self.assertEqual(recall.recall_eval(self.vault, top_k=2)["found"], 2)
+        self.assertEqual(recall.recall_eval(self.vault, top_k=0), report)
+        self.assertEqual(before, self.snapshot())
+        recall.recall_eval(self.vault, top_k=1, record=True)
+        logged = core.read_text(self.vault.path(recall.MISS_LOG))
+        self.assertIn("[[B/Plan.md#Signoff]]", logged)
+        self.assertIn("heading missing", logged)
+
     def test_daily_readers_agree_on_real_numbered_sessions(self):
         from vaultctl import daily_context
         _, path = self.daily()
