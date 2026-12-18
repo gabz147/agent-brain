@@ -24,6 +24,7 @@ DEAD_END_HINT = re.compile(r"\b(failed|fails|broke|broken|did not work|didn't wo
 INLINE_CODE = re.compile(r"`[^`\n]*`")
 WIKILINK = re.compile(r"\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]")
 MAX_ITEM = 300
+SESSION_HEADING = re.compile(r"^## Session \d+\b")
 
 
 def _clip(text):
@@ -31,7 +32,7 @@ def _clip(text):
     return text if len(text) <= MAX_ITEM else text[:MAX_ITEM - 1] + "…"
 
 
-def _unfenced_lines(text):
+def unfenced_lines(text):
     """Yield (line_number, line) outside fenced code blocks."""
     fence = None
     for number, line in enumerate(text.splitlines(), 1):
@@ -40,7 +41,7 @@ def _unfenced_lines(text):
             token = marker.group(1)
             if fence is None:
                 fence = token
-            elif token[0] == fence[0] and len(token) >= len(fence):
+            elif token[0] == fence[0] and len(token) >= len(fence) and not line[marker.end():].strip():
                 fence = None
             continue
         if fence is None:
@@ -51,12 +52,13 @@ def parse_day(value):
     """ISO `2026-09-28` or readable `September 28, 2026`."""
     value = value.strip()
     try:
-        return dt.date.fromisoformat(value[:10])
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            return dt.date.fromisoformat(value)
+        match = re.fullmatch(r"([A-Za-z]+) ([1-9]\d?), (\d{4})", value)
+        if match and match.group(1).capitalize() in MONTHS:
+            return dt.date(int(match.group(3)), MONTHS.index(match.group(1).capitalize()) + 1, int(match.group(2)))
     except ValueError:
         pass
-    match = re.fullmatch(r"([A-Za-z]+) ([1-9]\d?), (\d{4})", value)
-    if match and match.group(1).capitalize() in MONTHS:
-        return dt.date(int(match.group(3)), MONTHS.index(match.group(1).capitalize()) + 1, int(match.group(2)))
     return None
 
 
@@ -74,11 +76,25 @@ def _live_notes(vault):
 
 # ---------------------------------------------------------------- recall eval
 
+def _eval_cells(line):
+    """Only a pipe outside a wikilink and not escaped starts a new cell."""
+    line = line.strip()
+    if not line.startswith("|"):
+        return []
+    cells, start = [], 1
+    for match in re.finditer(r"\[\[[^\[\]]+\]\]|\\\||\|", line):
+        if match[0] == "|" and match.start() >= start:
+            cells.append(line[start:match.start()].replace(r"\|", "|").strip())
+            start = match.end()
+    cells.append(line[start:].replace(r"\|", "|").strip())
+    return cells
+
+
 def load_eval(text):
     """Rows of `| question | expected note | search terms |` from the eval note table."""
     cases = []
-    for _, line in _unfenced_lines(text):
-        cells = [c.strip() for c in line.strip().strip("|").split("|")] if line.lstrip().startswith("|") else []
+    for _, line in unfenced_lines(text):
+        cells = _eval_cells(line)
         if len(cells) < 3 or set(cells[0]) <= set("-: ") or cells[0].lower() == "question":
             continue
         expected = WIKILINK.findall(cells[1])
@@ -91,14 +107,23 @@ def load_eval(text):
 
 
 def has_heading(text, heading):
-    return any(re.fullmatch(r"#{1,6}\s+" + re.escape(heading) + r"\s*", line) for _, line in _unfenced_lines(text))
+    return any(re.fullmatch(r"#{1,6}\s+" + re.escape(heading) + r"\s*", line) for _, line in unfenced_lines(text))
+
+
+def _link_key(target):
+    return target.strip().replace("\\", "/").strip("/").casefold().removesuffix(".md")
+
+
+def _note_matches(rel, target):
+    """A bare name or a path suffix must match whole path components, with or without .md."""
+    return ("/" + _link_key(rel)).endswith("/" + _link_key(target))
 
 
 def score_note(stem, text, terms):
     """Mirror the contract's retrieval order: filename, then headings/links, then body."""
     name = stem.lower()
     lowered = text.lower()
-    headings = "\n".join(line for _, line in _unfenced_lines(text) if line.startswith("#")).lower()
+    headings = "\n".join(line for _, line in unfenced_lines(text) if line.startswith("#")).lower()
     links = " ".join(WIKILINK.findall(text)).lower()
     score = 0
     for term in terms:
@@ -149,6 +174,7 @@ def find_notes(vault, terms, top=8, daily=False, archive=False, lines=3):
 
 
 def recall_eval(vault, top_k=5, record=False):
+    top_k = max(top_k, 1)
     info = vault.inspect(EVAL_NOTE)
     if info["text"] is None:
         raise VaultError("Missing eval note: " + EVAL_NOTE)
@@ -156,23 +182,22 @@ def recall_eval(vault, top_k=5, record=False):
     if not cases:
         raise VaultError("Eval note has no | question | [[expected note]] | terms | rows")
     corpus = [(path.stem, rel, read_text(path)) for path, rel in _live_notes(vault) if rel != EVAL_NOTE and not is_daily(path)]
-    stems = {stem.lower() for stem, _, _ in corpus}
     results = []
     for case in cases:
         ranked = rank_notes(corpus, case["terms"])
-        order = [stem.lower() for _, _, stem in ranked]
-        target = case["expected"].lower()
-        rank = order.index(target) + 1 if target in order else None
-        note_text = next((text for stem, _, text in corpus if stem.lower() == target), "")
-        missing_heading = bool(case.get("heading")) and not has_heading(note_text, case["heading"])
+        candidates = {rel: text for _, rel, text in corpus if _note_matches(rel, case["expected"])}
+        hits = {rel for rel, text in candidates.items() if not case["heading"] or has_heading(text, case["heading"])}
+        # If the requested heading is absent, still show the note's rank for diagnosis.
+        rank = next((i for i, (_, rel, _) in enumerate(ranked, 1) if rel in (hits or candidates)), None)
+        missing_heading = bool(case["heading"]) and not hits
         results.append({**case, "rank": rank, "found": rank is not None and rank <= top_k and not missing_heading,
-                        "missing_note": target not in stems, "missing_heading": missing_heading,
+                        "missing_note": not candidates, "missing_heading": missing_heading,
                         "top": [stem for _, _, stem in ranked[:top_k]]})
     misses = [r for r in results if not r["found"]]
     report = {"outcome": "needs_review" if misses else "passed", "questions": len(results),
               "found": len(results) - len(misses), "top_k": top_k,
               "recall_at_k": round((len(results) - len(misses)) / len(results), 3),
-              "misses": [{k: r[k] for k in ("question", "expected", "rank", "missing_note", "missing_heading", "top")} for r in misses],
+              "misses": [{k: r[k] for k in ("question", "expected", "heading", "rank", "missing_note", "missing_heading", "top")} for r in misses],
               "method": "The ranking `vaultctl.py find` returns: filename, headings, wikilinks, body over live notes (no index)"}
     if record:
         report["recorded"] = record_eval(vault, report)
@@ -185,9 +210,12 @@ def record_eval(vault, report):
     stamp = format_note_time()
     line = f"- {stamp.split(' at ')[0]}: {report['found']}/{report['questions']} found in top {report['top_k']}"
     if report["misses"]:
-        line += "; misses: " + "; ".join(
-            f"\"{m['question']}\" (expected [[{m['expected']}]], rank {m['rank'] or 'none'}"
-            + (", note missing" if m["missing_note"] else "") + ")" for m in report["misses"])
+        details = []
+        for miss in report["misses"]:
+            target = miss["expected"] + ("#" + miss["heading"] if miss.get("heading") else "")
+            issue = ", note missing" if miss["missing_note"] else ", heading missing" if miss["missing_heading"] else ""
+            details.append(f"\"{miss['question']}\" (expected [[{target}]], rank {miss['rank'] or 'none'}{issue})")
+        line += "; misses: " + "; ".join(details)
     line += " `(automation)`"
     text = info["text"]
     if text is None:
@@ -206,15 +234,29 @@ def record_eval(vault, report):
 
 # ------------------------------------------------------------- consolidation
 
+def daily_session_blocks(text):
+    """Yield complete numbered sessions, preserving internal newlines and ignoring fenced headings."""
+    lines = text.splitlines(keepends=True)
+    start = None
+    for number, line in unfenced_lines(text):
+        if not line.startswith(("# ", "## ")):
+            continue
+        if start is not None:
+            yield "".join(lines[start:number - 1]).rstrip()
+        start = number - 1 if SESSION_HEADING.match(line) else None
+    if start is not None:
+        yield "".join(lines[start:]).rstrip()
+
+
 def daily_sessions(text):
     """Split a daily note into sessions with their `###` sections as item lists."""
     sessions, current, section = [], None, None
-    for _, line in _unfenced_lines(text):
-        if line.startswith("## Session"):
+    for _, line in unfenced_lines(text):
+        if SESSION_HEADING.match(line):
             current = {"heading": line.strip(), "sections": {}}
             sessions.append(current)
             section = None
-        elif line.startswith("## "):
+        elif line.startswith(("# ", "## ")):
             current = section = None
         elif current is not None and line.startswith("### "):
             section = line[4:].strip()
@@ -238,21 +280,30 @@ def _leading_day(value):
 
 def note_start(vault, note):
     """Default window for --note: the older of its handoff `_Last updated:` date and frontmatter `updated`."""
-    path = next((p for p, _ in _live_notes(vault) if not is_daily(p) and p.stem.lower() == note.strip().lower()), None)
-    if path is None:
+    matches = [p for p, rel in _live_notes(vault) if not is_daily(p) and _note_matches(rel, note)]
+    if not matches:
         raise VaultError("--note: no live note named " + note)
-    text = read_text(path)
+    if len(matches) > 1:
+        raise VaultError("--note: ambiguous name; include the folder path for " + note)
+    text = read_text(matches[0])
     fields, _ = frontmatter(text)
-    handoff = re.search(r"^_Last updated:\s*(.+)$", text, re.M)
-    dates = [d for d in (_leading_day(fields.get("updated", "")), _leading_day(handoff.group(1) if handoff else "")) if d]
+    handoff = next((line.partition(":")[2] for _, line in unfenced_lines(text) if line.startswith("_Last updated:")), "")
+    dates = [d for d in (_leading_day(fields.get("updated", "")), _leading_day(handoff)) if d]
     return min(dates) if dates else None
 
 
-def _mentions(session, note):
-    key = note.strip().lower()
-    if key in session["heading"].lower():
-        return True
-    return any(link.strip().lower() == key for item in session["sections"].get("Notes Touched", []) for link in WIKILINK.findall(item))
+def _touched_links(session, by_stem):
+    """One entry per touched note, retaining qualified paths where bare names collide."""
+    links = {}
+    for item in session["sections"].get("Notes Touched", []):
+        for link in WIKILINK.findall(item):
+            key = link.strip()
+            names = by_stem.get(_link_key(key).rsplit("/", 1)[-1], [])
+            matches = [name for name in names if _note_matches(name, key)]
+            if len(matches) == 1:
+                key = Path(matches[0]).stem if len(names) == 1 else matches[0][:-3]
+            links[key] = matches
+    return links
 
 
 def consolidate_context(vault, days=None, since=None, note=None):
@@ -277,37 +328,39 @@ def consolidate_context(vault, days=None, since=None, note=None):
             start = dt.date.fromisoformat(state["through"]) + dt.timedelta(days=1)
         else:
             start = today - dt.timedelta(days=6)
-    stems = {path.stem.lower() for path, _ in _live_notes(vault)}
+    by_stem, dailies = {}, []
+    for path, rel in _live_notes(vault):
+        by_stem.setdefault(path.stem.casefold(), []).append(rel)
+        day = parse_day(path.stem) if is_daily(path) else None
+        if day and start <= day <= today:
+            dailies.append((day, path, rel))
     listed = []
     touched, open_items, decisions, dead_ends, unresolved, sessions_seen = {}, [], [], [], set(), 0
     covered = []
-    for path, rel in _live_notes(vault):
-        if not is_daily(path):
-            continue
-        day = dt.date.fromisoformat(path.stem)
-        if not start <= day <= today:
-            continue
+    # Month folders sort by month first. Order the actual sessions, not just the date summary.
+    for _, path, rel in sorted(dailies):
         covered.append(path.stem)
         for session in daily_sessions(read_text(path)):
-            if note and not _mentions(session, note):
+            links = _touched_links(session, by_stem)
+            if (note and _link_key(note) not in session["heading"].casefold()
+                    and not any(_note_matches(paths[0] if len(paths) == 1 else key, note)
+                                for key, paths in links.items())):
                 continue
             sessions_seen += 1
             ref = {"daily": rel, "session": session["heading"]}
             if note:
                 listed.append(ref)
             sections = session["sections"]
-            for item in sections.get("Notes Touched", []):
-                for link in WIKILINK.findall(item):
-                    key = link.strip()
-                    touched.setdefault(key, []).append(ref)
-                    if key.lower() not in stems:
-                        unresolved.add(key)
+            for key, paths in links.items():
+                touched.setdefault(key, []).append(ref)
+                if not paths:
+                    unresolved.add(key)
             open_items += [{**ref, "item": _clip(i)} for i in sections.get("What's Still In Progress", [])]
             decisions += [{**ref, "item": _clip(i)} for i in sections.get("Decisions Made", [])]
             dead_ends += [{**ref, "item": _clip(i)} for s in ("What Got Done", "What's Still In Progress")
                           for i in sections.get(s, []) if DEAD_END_HINT.search(i)]
     result = {"outcome": "context", "from": start.isoformat(), "through": today.isoformat(),
-              "days_with_notes": sorted(covered), "sessions": sessions_seen,
+              "days_with_notes": covered, "sessions": sessions_seen,
               "last_marked": state.get("through"), "state_file": str(state_path),
               "touched_notes": sorted(({"note": k, "sessions": len(v), "refs": v[:5]} for k, v in touched.items()),
                                       key=lambda row: -row["sessions"]),
@@ -340,7 +393,7 @@ HANDOFF_LIMIT = 3000  # the cap the handoff skill, template and Contract state
 
 def handoff_report(rel, text, report):
     """Measurement only: a handoff older than its note, oversized, or under a nonstandard heading."""
-    lines = [line for _, line in _unfenced_lines(text)]
+    lines = [line for _, line in unfenced_lines(text)]
     start = next((i for i, line in enumerate(lines) if line.startswith("## Handoff")), None)
     if start is None:
         return
@@ -367,7 +420,7 @@ def fact_freshness(vault, max_age_days=90):
             continue  # Daily history is dated by construction.
         text = read_text(path)
         markers = 0
-        for number, line in _unfenced_lines(text):
+        for number, line in unfenced_lines(text):
             # Inline code shows the convention; it is not a dated fact.
             for match in AS_OF.finditer(INLINE_CODE.sub("", line)):
                 markers += 1
@@ -398,27 +451,31 @@ BRIEF_LINE = 160
 HOOK_ERROR_DAYS = 7
 
 
-def _clip_to(text, limit):
-    """Clip to a UTF-8 byte budget, since the brief's cap is in bytes."""
-    text = " ".join(text.split())
-    if len(text.encode("utf-8")) <= limit:
+def _byte_cap(text, limit):
+    """Cut once at a UTF-8 boundary, without repeatedly encoding an oversized note."""
+    raw = text.encode("utf-8")
+    if len(raw) <= limit:
         return text
-    while text and len(text.encode("utf-8")) > limit - 3:
-        text = text[:-1]
-    return text + "…"
+    if limit < 3:
+        return raw[:max(0, limit)].decode("utf-8", errors="ignore")
+    return raw[:limit - 3].decode("utf-8", errors="ignore") + "…"
+
+
+def _clip_to(text, limit):
+    return _byte_cap(" ".join(text.split()), limit)
 
 
 def latest_daily(vault):
     """The newest dated daily note: day, Open line and session headings, read without the bodies."""
-    dailies = [p for p in vault.notes() if is_daily(p)]
+    dailies = [p for p in vault.notes() if is_daily(p) and parse_day(p.stem)]
     if not dailies:
         return None
     path = max(dailies, key=lambda p: p.stem)  # stems are ISO dates; month folders sort by month, not year
     open_line, sessions = None, []
-    for _, line in _unfenced_lines(read_text(path)):
+    for _, line in unfenced_lines(read_text(path)):
         if line.startswith("**Open for tomorrow:**"):
             open_line = line[len("**Open for tomorrow:**"):].strip()
-        elif re.match(r"^## Session \d+\b", line):
+        elif SESSION_HEADING.match(line):
             sessions.append(line[3:].strip())
     return {"day": path.stem, "open": open_line, "sessions": sessions}
 
@@ -428,10 +485,11 @@ def active_now(vault):
     info = vault.inspect("Active Priorities.md")
     if info["text"] is None:
         return []
-    section = re.search(r"^## Active Now\r?\n(.*?)(?=^## |\Z)", info["text"], re.S | re.M)
-    items = []
-    for line in (section.group(1).splitlines() if section else []):
-        if line.startswith("- ") and line.strip() != "- None":
+    items, active = [], False
+    for _, line in unfenced_lines(info["text"]):
+        if line.startswith(("# ", "## ")):
+            active = line.strip() == "## Active Now"
+        elif active and line.startswith("- ") and line.strip() != "- None":
             items.append(re.sub(r"\s*`touched: \d{4}-\d{2}-\d{2}`", "", line[2:]).strip())
     return items
 
@@ -458,7 +516,7 @@ def recent_hook_errors(automation_dir, days=HOOK_ERROR_DAYS):
 def session_brief(vault, automation_dir=None, cap=BRIEF_CAP):
     """Plain-text continuity for the start of a session: navigation, never evidence. Reads only; never raises."""
     if not (vault.root / "VAULT-INDEX.md").is_file():
-        return f"Brain: no vault at {vault.root}; run the Agent Brain setup."
+        return _byte_cap(f"Brain: no vault at {vault.root}; run the Agent Brain setup.", cap)
     lines = []  # (priority, text); the lowest priority is dropped first under the cap
 
     def add(priority, text):
@@ -522,4 +580,4 @@ def session_brief(vault, automation_dir=None, cap=BRIEF_CAP):
             break
         if lines[i][0] < 8:
             kept.discard(i)
-    return "\n".join(lines[i][1] for i in sorted(kept))
+    return _byte_cap("\n".join(lines[i][1] for i in sorted(kept)), cap)

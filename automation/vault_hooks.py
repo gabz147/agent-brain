@@ -7,8 +7,8 @@ import json
 from pathlib import Path
 import re
 
-from vault_core import DEFAULT_AUTOMATION, Vault, iso_normalize, read_text
-from vault_sources import source_key, verified_receipts
+from vault_core import DEFAULT_AUTOMATION, Vault, iso_normalize, sha
+from vault_sources import acknowledged_receipt, blocks
 
 READ_ONLY = re.compile(r"^\s*(?:ls|dir|pwd|cd|cat|type|head|tail|wc|grep|rg|find|which|where|echo|printf|stat|file|du|df|jq|tree|date|whoami|hostname|git\s+(?:status|log|diff|show|branch|remote|rev-parse|describe)|Get-(?:ChildItem|Content|Item|Location|Command|Process|Date|Service)|Test-Path|Select-String|Measure-Object)\b", re.I)
 # One successful durable command is substantive work on its own.
@@ -51,6 +51,7 @@ def latest_turn(path, initial_bytes=256 * 1024):
                 if row.get("type") not in ("user", "assistant") or row.get("isSidechain"):
                     continue
                 row["_end"] = position  # absolute byte offset, comparable with receipt ranges
+                row["_line_sha256"] = sha(raw)
                 rows.append(row)
             boundary = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].get("type") == "user" and rows[i].get("origin", {}).get("kind") == "human"), None)
             if boundary is not None:
@@ -61,7 +62,8 @@ def latest_turn(path, initial_bytes=256 * 1024):
     return []
 
 
-def signals(rows):
+def signals(rows, *, turn=()):
+    """Count only new results, using the whole turn to identify calls still pending at checkpoint time."""
     calls, succeeded, text_chars = {}, set(), 0
     for row in rows[1:]:
         content = row.get("message", {}).get("content", [])
@@ -77,6 +79,15 @@ def signals(rows):
                 calls[block.get("id")] = block
             elif kind == "tool_result" and not block.get("is_error", False):
                 succeeded.add(block.get("tool_use_id"))
+    missing = succeeded - calls.keys()
+    if missing:
+        for row in turn:
+            content = row.get("message", {}).get("content")
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("id") in missing:
+                    calls[block["id"]] = block
     writes, shells, durable = [], [], []
     for call_id in succeeded:
         call = calls.get(call_id, {})
@@ -166,6 +177,7 @@ def latest_antigravity_turn(path, initial_bytes=256 * 1024):
                 if kind not in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC") and src != "MODEL":
                     continue
                 row["_end"] = position
+                row["_line_sha256"] = sha(raw)
                 rows.append(row)
             boundary = next((i for i in range(len(rows) - 1, -1, -1)
                              if _ag_type(rows[i]) == "USER_INPUT" and _ag_source(rows[i]) in (None, "", "USER_EXPLICIT")), None)
@@ -267,11 +279,24 @@ def since_acknowledgment(vault, session_id, rows, provider="claude"):
         turn_key = str(step if step is not None else rows[0].get("created_at"))
     else:
         turn_key = str(rows[0].get("uuid") or rows[0].get("timestamp"))
-    completed = vault.state / "live" / (source_key(provider, session_id) + ".json")
-    if completed.exists():
-        acknowledgment = json.loads(read_text(completed))
-        if acknowledgment.get("turn_key") == turn_key and any(r["id"] == acknowledgment.get("receipt_id") for r in verified_receipts(vault, provider, session_id)):
-            through = acknowledgment.get("through") or 0
+    receipt = acknowledged_receipt(vault, provider, session_id, turn_key)
+    if receipt:
+        # Rewriting an ignored gap can introduce new work without moving any saved byte offset.
+        saved = {span["end"]: span["line_sha256"] for span in receipt["ranges"]}
+        through = receipt["ranges"][-1]["end"]
+        for row in rows:
+            end = row.get("_end", 0)
+            if end > through:
+                continue
+            if end in saved:
+                if saved.pop(end) != row.get("_line_sha256"):
+                    return rows, None
+            elif provider == "claude" and blocks(row.get("message", {}).get("content")).strip():
+                return rows, None
+            elif (provider == "antigravity" and _ag_type(row) == "PLANNER_RESPONSE" and row.get("tool_calls")
+                  and not AG_INCOMPLETE_STATUS.search(str(row.get("status")))):
+                return rows, None
+        if not saved:
             return [rows[0]] + [r for r in rows[1:] if r.get("_end", 0) > through], through
     return rows, None
 
@@ -295,13 +320,13 @@ def transcript_delta(vault, session_id, transcript, current_ms, provider="claude
     if not rows:
         return None
     turn_key = str(rows[0].get("uuid") or rows[0].get("timestamp"))
-    rows, through = since_acknowledgment(vault, session_id, rows, provider="claude")
-    evidence = signals(rows)
+    recent, through = since_acknowledgment(vault, session_id, rows, provider="claude")
+    evidence = signals(recent, turn=rows)
     durable = bool(evidence["writes"] or evidence["durable"])
     # After this turn's checkpoint, only later writes or durable commands count.
     substantive = evidence["substantive"] and not (through is not None and not durable)
     # An orchestration still waiting on background agents checkpoints once, at the end.
-    if substantive and not durable and pending_agents(rows, current_ms):
+    if substantive and not durable and pending_agents(recent, current_ms):
         substantive = False
     return {"turn_key": turn_key, "through": through, "substantive": substantive}
 
