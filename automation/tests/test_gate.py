@@ -124,6 +124,41 @@ class GateTests(Fixture):
         self.vault.commit([{"path": "00 - Inbox/Gate note.md", "expected_sha256": None, "content": NOTE}], "gpt-6", "Add a note")
         self.assertTrue(self.stop(at=10_000_000 + 700_000)[1])
 
+    def test_only_completed_local_transactions_count_as_work(self):
+        result = self.vault.commit([{"path": "00 - Inbox/Gate note.md", "expected_sha256": None,
+                                     "content": NOTE}], "gpt-6", "Add a note")
+        manifest = self.vault.backups / result["transaction_id"] / "manifest.json"
+        saved = json.loads(core.read_text(manifest))
+        for name, changes in (("foreign", {"root": str(self.base / "other-vault")}),
+                              ("abandoned", {"status": "abandoned"}), ("pending", {"status": "prepared"}),
+                              ("partial", {"status": "interrupted"}), ("copied", {"transaction_id": "other"}),
+                              ("no-files", {"files": []}), ("no-time", {"completed_at": "yesterday"}),
+                              ("no-reason", {"reason": None}), ("checkpoint", {"reason": "Capture test"})):
+            core.atomic_json(self.vault.backups / name / "manifest.json",
+                             {**saved, "transaction_id": name, **changes})
+        core.atomic_json(self.vault.backups / "malformed" / "manifest.json", [])
+        self.assertEqual(gate.controller_commits_since(self.vault, None), 1)
+        # Re-indexing an old directory cannot turn it into a new commit.
+        when = gate._stamp(saved["completed_at"])
+        os.utime(manifest.parent, (when.timestamp() + 2,) * 2)
+        self.assertEqual(gate.controller_commits_since(self.vault, when), 0)
+
+    def test_bad_turnlog_rows_do_not_mask_real_writes(self):
+        key = gate._key("codex", {"session_id": "s-1"})[0]
+        log = gate.turnlog_path(self.vault, key)
+        log.parent.mkdir(parents=True)
+        log.write_bytes(b'null\n[]\n{"partial":\n{"at":"bad"}\n\xff\n')
+        self.assertEqual(self.stop(), (0, "", ""))
+        self.run_hook("PostToolUse", patch_payload(self.work, "s-1", "code.py"))
+        self.assertTrue(self.stop(at=10_000_000 + 700_000)[1])
+        args = ["--vault", str(self.vault.root), "--state", str(self.vault.state),
+                "--backups", str(self.vault.backups), "checkpoint",
+                "--source", "codex", "--session", "s-1", "--model", "gpt-6"]
+        for flags in (["--trivial", "No work"], []):
+            with mock.patch("sys.stdin", io.StringIO('{"disposition":"trivial","reason":"No work"}')):
+                with self.assertRaisesRegex(core.VaultError, "1 vault/project writes"):
+                    main(args + flags)
+
     def test_post_tool_validates_vault_notes_it_wrote(self):
         note = self.vault.root / "00 - Inbox/Bad.md"
         note.parent.mkdir()

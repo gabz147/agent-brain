@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import datetime as dt
+import itertools
 import json
 from pathlib import Path
 import re
@@ -13,10 +15,12 @@ import sys
 from vault_core import (DEFAULT_AUTOMATION, DEFAULT_BACKUPS, DEFAULT_STATE, DEFAULT_VAULT, Vault, VaultError,
                         ISO_TIME, append_jsonl, atomic_json, brain_config, file_lock, format_note_time, frontmatter,
                         is_daily, model_label, now, parse_note_time, read_text, sha, validate)
-from vault_sources import source_key, stream_units, verified_receipts
-from vault_capture import apply_proposal
+from vault_sources import (acknowledged_receipt, matches_source_prefix, source_key, stream_units,
+                           verified_receipt, verified_receipts)
+from vault_capture import apply_proposal, finish_pending_receipt, prepared_source, validate_checkpoint_input
 from vault_hygiene import hygiene, profile_drift, snapshots
-from vault_recall import consolidate_context, fact_freshness, find_notes, mark_consolidated, recall_eval, session_brief
+from vault_recall import (SESSION_HEADING, consolidate_context, fact_freshness, find_notes, mark_consolidated,
+                          recall_eval, session_brief, unfenced_lines)
 
 
 def load_input(path):
@@ -61,23 +65,10 @@ def daily_context(vault, path):
     problems = validate(text, resolved)
     if problems:
         raise VaultError("Invalid daily note: " + "; ".join(problems))
-    # Fenced examples are not actual session headings.
-    fence = None
-    for number, line in enumerate(text.splitlines(), 1):
-        marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
-        if marker:
-            token = marker.group(1)
-            if fence is None:
-                fence = token
-            elif token[0] == fence[0] and len(token) >= len(fence) and not line.strip()[len(token):].strip():
-                fence = None
-            continue
-        if fence:
-            continue
+    for number, line in unfenced_lines(text):
         if line.startswith("**Open for tomorrow:**"):
             entry["open_next"] = line
-        match = re.match(r"^## Session (\d+)\b", line)
-        if match:
+        if SESSION_HEADING.match(line):
             entry["sessions"].append({"line": number, "heading": line})
     return entry
 
@@ -132,46 +123,42 @@ def default_evidence(units):
     return [{"unit_id": unit["id"], "quote": unit["text"][:120]}]
 
 
-def _codex_transcript_evidence(vault, args):
+def _codex_transcript_evidence(vault, args, units=None):
     """Writes and durable commands in the latest Codex turn since its last verified checkpoint."""
     from vault_hooks import durable_command
-    units = list(stream_units(args.transcript, "codex", args.session))
+    if units is None:
+        units = list(stream_units(args.transcript, "codex", args.session))
     if not units:
         return {"writes": [], "durable": 0}
     last_turn = next((u["turn_key"] for u in reversed(units) if u.get("turn_key")), None)
     if not last_turn:
         return {"writes": [], "durable": 0}
     turn_units = [u for u in units if u.get("turn_key") == last_turn]
-    completed = vault.state / "live" / (source_key("codex", args.session) + ".json")
-    through = 0
-    if completed.exists():
-        try:
-            ack = json.loads(read_text(completed))
-            if ack.get("turn_key") == last_turn and any(r["id"] == ack.get("receipt_id") for r in verified_receipts(vault, "codex", args.session)):
-                through = ack.get("through") or 0
-        except (OSError, ValueError):
-            pass
+    receipt = acknowledged_receipt(vault, "codex", args.session, last_turn)
+    through = receipt["ranges"][-1]["end"] if receipt and matches_source_prefix(receipt, turn_units) else 0
     writes, durable = [], 0
-    for u in turn_units:
-        if u.get("end", 0) <= through or u.get("role") != "tool_call":
-            continue
+    calls = (u for u in turn_units if u["end"] > through and u["role"] == "tool_call")
+    # The transcript reader bounds each fragment. Parse the complete call once per source line.
+    for _, fragments in itertools.groupby(calls, key=lambda u: u["start"]):
         try:
-            payload = json.loads(u["text"])
+            payload = json.loads("".join(u["text"] for u in fragments))
         except ValueError:
             continue
         name = payload.get("name") or ""
         raw_args = payload.get("input") or payload.get("arguments") or ""
+        if isinstance(raw_args, str) and raw_args.lstrip().startswith("{"):
+            try:
+                raw_args = json.loads(raw_args)
+            except ValueError:
+                pass
         if name == "apply_patch":
             from vault_gate import patch_paths
-            writes.extend(p for p in patch_paths(raw_args) if not re.search(r"(?i)[\\/](?:temp|scratchpad)[\\/]", p))
+            patch = raw_args
+            if isinstance(raw_args, dict):
+                patch = raw_args.get("input") or raw_args.get("patch") or raw_args.get("command") or raw_args.get("patch_text")
+            writes.extend(p for p in patch_paths(patch) if not re.search(r"(?i)[\\/](?:temp|scratchpad)[\\/]", p))
         elif name in ("shell_command", "exec_command", "shell"):
-            cmd = raw_args
-            if isinstance(raw_args, str) and raw_args.lstrip().startswith("{"):
-                try:
-                    parsed = json.loads(raw_args)
-                    cmd = parsed.get("command") or parsed.get("cmd") or raw_args
-                except ValueError:
-                    pass
+            cmd = (raw_args.get("command") or raw_args.get("cmd") or "") if isinstance(raw_args, dict) else raw_args
             pieces = [piece for piece in re.split(r"[;\n]|&&|\|\|", str(cmd)) if piece.strip()]
             if any(durable_command(piece) for piece in pieces):
                 durable += 1
@@ -182,7 +169,7 @@ def _turnlog_evidence(vault, args):
     """Writes and durable commands recorded in state-v2/turnlog since the last verified receipt."""
     if not args.source or not args.session:
         return {"writes": [], "durable": 0}
-    from vault_gate import _stamp, turnlog_path
+    from vault_gate import _stamp, turnlog_events_since, turnlog_path
     key = source_key(args.source, args.session)
     log = turnlog_path(vault, key)
     if not log.exists():
@@ -190,31 +177,26 @@ def _turnlog_evidence(vault, args):
     receipts = verified_receipts(vault, args.source, args.session)
     covered = max((s for s in (_stamp(r.get("at")) for r in receipts) if s), default=None)
     writes, durable = [], 0
-    for line in read_text(log).splitlines():
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        at = _stamp(row.get("at"))
-        if at and (covered is None or at > covered):
-            writes.extend(row.get("paths") or [])
-            if row.get("durable"):
-                durable += 1
+    for row in turnlog_events_since(vault, key, covered):
+        writes.extend(row["paths"])
+        if row.get("durable"):
+            durable += 1
     return {"writes": writes, "durable": durable}
 
 
-def refuse_trivial(vault, args):
+def refuse_trivial(vault, args, units=None):
     """A trivial disposition must not hide durable work done since this turn's last checkpoint."""
     from vault_hooks import antigravity_signals, latest_antigravity_turn, latest_turn, signals, since_acknowledgment
     evidence = {"writes": [], "durable": 0}
     if args.transcript and args.source == "claude":
-        rows, _ = since_acknowledgment(vault, args.session, latest_turn(args.transcript), provider="claude")
-        evidence = signals(rows) if rows else evidence
+        turn = latest_turn(args.transcript)
+        rows, _ = since_acknowledgment(vault, args.session, turn, provider="claude")
+        evidence = signals(rows, turn=turn) if rows else evidence
     elif args.transcript and args.source == "antigravity":
         rows, _ = since_acknowledgment(vault, args.session, latest_antigravity_turn(args.transcript), provider="antigravity")
         evidence = antigravity_signals(rows) if rows else evidence
     elif args.transcript and args.source == "codex":
-        evidence = _codex_transcript_evidence(vault, args)
+        evidence = _codex_transcript_evidence(vault, args, units)
     if not evidence["writes"] and not evidence["durable"]:
         evidence = _turnlog_evidence(vault, args)
     if evidence["writes"] or evidence["durable"]:
@@ -222,28 +204,90 @@ def refuse_trivial(vault, args):
                          f"{evidence['durable']} durable commands since its last checkpoint; record them as a captured session")
 
 
-def checkpoint(vault, args, payload):
-    units = live_units(args)
-    signer = model_label(next((u["model"] for u in reversed(units) if u.get("model")), None))
-    # Verification tool output grows the transcript between retries. Bind the
-    # same prepared checkpoint to its human turn and payload, not that tail.
-    prepared = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    capture_id = "live-" + sha((source_key(args.source, args.session) + ":" + units[0]["id"] + ":" + prepared).encode())
-    payload = copy.deepcopy(payload)
-    fill_days(payload, units)
-    proposal = {"disposition": payload.get("disposition", "captured"), "reason": payload.get("reason", "Interactive checkpoint"),
-                "evidence": payload.get("evidence") or default_evidence(units),
-                "days": payload.get("days", []), "operations": payload.get("operations", []), "anchors": payload.get("anchors", [])}
-    current_ids = {u["id"] for u in units}
-    receipt = next((r for r in verified_receipts(vault, args.source, args.session)
-                    if r["id"] == capture_id and all(unit in current_ids for unit in r["units"])), None)
-    if receipt is None:
-        receipt = apply_proposal(vault, proposal, signer, units, args.source, args.session, capture_id)
-    # A separate acknowledgment is written only after the daily receipt passes.
-    atomic_json(vault.state / "live" / (source_key(args.source, args.session) + ".json"),
-                {"turn_key": units[-1]["turn_key"], "receipt_id": receipt["id"], "status": receipt["disposition"],
-                 "completed_at": now().isoformat(), "through": max(r["end"] for r in receipt["ranges"])})
+def check_trivial(vault, args, payload, units=None):
+    """Check all input modes before reusing or creating a receipt, including on retries."""
+    if payload.get("disposition") != "trivial":
+        return
+    reason = payload.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        raise VaultError("--trivial needs a reason")
+    refuse_trivial(vault, args, units)
+
+
+def _transcript_signer(units):
+    return model_label(next((u["model"] for u in reversed(units) if u.get("model")), None))
+
+
+def _acknowledge(vault, args, receipt, units, retry):
+    live = vault.state / "live" / (source_key(args.source, args.session) + ".json")
+    if units:
+        turn_key, through = units[-1]["turn_key"], receipt["ranges"][-1]["end"]
+        # Retrying an older proposal must not rewind a later checkpoint from this same turn.
+        if retry:
+            previous = acknowledged_receipt(vault, args.source, args.session, turn_key)
+            if previous and previous["ranges"][-1]["end"] >= through and matches_source_prefix(previous, units):
+                return
+    else:
+        turn_key, through = receipt["id"], None
+        try:
+            previous = json.loads(read_text(live))
+        except (OSError, ValueError):
+            previous = {}
+        # A self-report never replaces the Stop gate's transcript-bound acknowledgment.
+        if isinstance(previous, dict) and previous.get("through") is not None:
+            return
+    atomic_json(live, {"turn_key": turn_key, "receipt_id": receipt["id"], "status": receipt["disposition"],
+                       "completed_at": now().isoformat(), "through": through})
+
+
+def _save_checkpoint(vault, args, payload, capture_id, units):
+    """Both tiers check work, verify or create one receipt, then acknowledge it under the session lock."""
+    check_trivial(vault, args, payload, units)
+    receipt = verified_receipt(vault, args.source, args.session, capture_id)
+    retry = receipt is not None
+    covered = units
+    if retry and units:
+        if not matches_source_prefix(receipt, units):
+            raise VaultError("Checkpoint source changed; review the transcript and prepare a new checkpoint")
+        covered = units[:len(receipt["units"])]
+    reason = payload.get("reason", "Interactive checkpoint" if units else "Attested checkpoint")
+    disposition = payload.get("disposition", "captured")
+    boundary = (prepared_source(vault, capture_id, units) if units and not retry and disposition == "captured"
+                else contextlib.nullcontext((covered, None)))
+    with boundary as (covered, covered_at):
+        signer = _transcript_signer(covered) if units else model_label(args.model)
+        evidence = payload.get("evidence") or (default_evidence(covered) if units else None)
+        if retry:
+            if receipt.get("writer_model") != signer:
+                raise VaultError("Checkpoint model changed; review the stored receipt and prepare a new checkpoint")
+            if (receipt["disposition"] != disposition or receipt["reason"] != reason
+                    or (evidence and receipt["evidence"] != evidence)):
+                raise VaultError("Stored receipt does not match the requested checkpoint")
+            if units and disposition == "captured":
+                finish_pending_receipt(vault, receipt)
+        else:
+            if units:
+                fill_days(payload, covered)
+            proposal = {"disposition": disposition, "reason": reason,
+                        "evidence": evidence or [workspace_evidence(args.source, args.model)],
+                        "days": payload.get("days", []), "operations": payload.get("operations", []),
+                        "anchors": payload.get("anchors", [])}
+            receipt = apply_proposal(vault, proposal, signer, covered, args.source, args.session, capture_id,
+                                     tier="transcript" if units else "attested",
+                                     model_source="transcript" if units else "self-report", covered_at=covered_at)
+    _acknowledge(vault, args, receipt, units, retry)
     return receipt
+
+
+def checkpoint(vault, args, payload):
+    key = source_key(args.source, args.session)
+    # Concurrent retries must see the same committed receipt before they prepare another one.
+    with file_lock(vault.state / "locks" / (key + ".checkpoint.lock")):
+        units = live_units(args)
+        # Verification output grows the transcript between retries. Bind to the human turn, not that tail.
+        prepared = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        capture_id = "live-" + sha((key + ":" + units[0]["id"] + ":" + prepared).encode())
+        return _save_checkpoint(vault, args, copy.deepcopy(payload), capture_id, units)
 
 
 SUMMARY_FLAGS = (("done", "What Got Done"), ("next", "What's Still In Progress"), ("decision", "Decisions Made"),
@@ -262,7 +306,7 @@ def event_time(value):
 
 def flags_payload(args):
     """The checkpoint JSON an agent would otherwise write, built from repeatable flags."""
-    if args.input:
+    if args.input is not None:
         raise VaultError("Use the summary flags or --input, not both")
     if not args.topic or not args.done:
         raise VaultError("The summary flags need --topic and at least one --done")
@@ -292,7 +336,6 @@ def attested_checkpoint(vault, args, payload):
     """A checkpoint for an agent with no transcript: the agent names itself and its model, the receipt says it is attested."""
     if not args.model:
         raise VaultError("Without --transcript, pass --model with the verified runtime model id (and --source as the agent id)")
-    signer = model_label(args.model)
     agent = args.source or "agent"
     payload = copy.deepcopy(payload)
     stamp = now()
@@ -302,26 +345,14 @@ def attested_checkpoint(vault, args, payload):
     # A retry of the same flags must find the same receipt, so the id binds the
     # agent's content and day, never the clock time or a generated session.
     session = args.session or "day-" + (payload["days"][0]["day"] if payload.get("days") else today)
+    key = source_key(agent, session)
     prepared = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    capture_id = "attested-" + sha((source_key(agent, session) + ":" + prepared).encode())
+    capture_id = "attested-" + sha((key + ":" + prepared).encode())
     for entry in payload.get("days", []):
         entry.setdefault("time", stamp.strftime("%I:%M %p").lstrip("0"))
-    proposal = {"disposition": payload.get("disposition", "captured"), "reason": payload.get("reason", "Attested checkpoint"),
-                "evidence": payload.get("evidence") or [workspace_evidence(agent, args.model)],
-                "days": payload.get("days", []), "operations": payload.get("operations", []), "anchors": payload.get("anchors", [])}
-    receipt = next((r for r in verified_receipts(vault, agent, session) if r["id"] == capture_id), None)
-    if receipt is None:
-        receipt = apply_proposal(vault, proposal, signer, [], agent, session, capture_id, tier="attested", model_source="self-report")
-    live = vault.state / "live" / (source_key(agent, session) + ".json")
-    try:
-        transcript_ack = live.exists() and json.loads(read_text(live)).get("through") is not None
-    except (OSError, ValueError):
-        transcript_ack = False
-    # A claim never replaces the Stop gate's transcript-bound acknowledgment.
-    if not transcript_ack:
-        atomic_json(live, {"turn_key": capture_id, "receipt_id": receipt["id"], "status": receipt["disposition"],
-                           "completed_at": now().isoformat(), "through": None})
-    return receipt
+    resolved = argparse.Namespace(source=agent, session=session, model=args.model, transcript=None)
+    with file_lock(vault.state / "locks" / (key + ".checkpoint.lock")):
+        return _save_checkpoint(vault, resolved, payload, capture_id, [])
 
 
 CONTRACT = "10 - Resources/Vault Workflow Contract.md"
@@ -516,16 +547,17 @@ def main(argv=None):
                 "days": sorted({u["day"] for u in units}), "latest_event": {k: units[-1][k] for k in ("day", "time", "end")},
                 "day_times": day_times(units), "units": len(units), "first_evidence": default_evidence(units)[0]}
     if args.command == "checkpoint":
-        flagged = args.topic is not None or any(getattr(args, flag) for flag, _ in SUMMARY_FLAGS)
+        flagged = (any(value is not None for value in (args.topic, args.open, args.day, args.time, args.reason))
+                   or any(getattr(args, flag) for flag, _ in SUMMARY_FLAGS))
         if args.trivial is not None:
-            if not args.trivial.strip():
-                raise VaultError("--trivial needs a reason")
-            refuse_trivial(vault, args)
+            if args.input is not None or flagged:
+                raise VaultError("Use --trivial instead of --input or the summary flags, not both")
             payload = {"disposition": "trivial", "reason": args.trivial.strip()}
         elif flagged:
             payload = flags_payload(args)
         else:
             payload = load_input(args.input)
+        validate_checkpoint_input(payload)
         if args.transcript:
             if not args.source or not args.session:
                 raise VaultError("--transcript needs --source claude|codex|antigravity and --session")

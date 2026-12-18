@@ -45,6 +45,53 @@ class RecallTests(Fixture):
         self.assertEqual([c["expected"] for c in cases], ["Machine Inventory", "Decisions", "Ghost Note"])
         self.assertEqual(cases[0]["terms"], ["printer", "model"])
 
+    def test_eval_keeps_pipes_in_wikilinks_and_escaped_cells(self):
+        cases = recall.load_eval(r"| One \| two | [[Plans/Work.md#Next\|to do]] | first, second |" + "\n"
+                                 "| Plain alias | [[Work|project]] | third |")
+        self.assertEqual(cases, [{"question": "One | two", "expected": "Plans/Work.md", "heading": "Next",
+                                  "terms": ["first", "second"]},
+                                 {"question": "Plain alias", "expected": "Work", "heading": None, "terms": ["third"]}])
+
+    def test_eval_does_not_borrow_a_heading_from_another_note_with_the_same_name(self):
+        self.write("A/Plan.md", "\n# Plan\n\n## Signoff\n- quartz\n")
+        self.write("B/Plan.md", "\n# Plan\n\n## Quartz\n- quartz quartz\n")
+        self.write(recall.EVAL_NOTE, "\n# Recall Eval\n\n"
+                   "| Who signs? | [[Plan#Signoff]] | quartz |\n"
+                   "| In B? | [[B/Plan.md#Signoff]] | quartz |\n"
+                   "| Which path? | [[B/Plan]] | quartz |\n")
+        before = self.snapshot()
+        report = recall.recall_eval(self.vault, top_k=1)
+        self.assertEqual(report["found"], 1)
+        misses = {miss["question"]: miss for miss in report["misses"]}
+        self.assertEqual(misses["Who signs?"]["rank"], 2)
+        self.assertFalse(misses["Who signs?"]["missing_heading"])
+        self.assertFalse(misses["In B?"]["missing_note"])
+        self.assertTrue(misses["In B?"]["missing_heading"])
+        self.assertEqual(recall.recall_eval(self.vault, top_k=2)["found"], 2)
+        self.assertEqual(recall.recall_eval(self.vault, top_k=0), report)
+        self.assertEqual(before, self.snapshot())
+        recall.recall_eval(self.vault, top_k=1, record=True)
+        logged = core.read_text(self.vault.path(recall.MISS_LOG))
+        self.assertIn("[[B/Plan.md#Signoff]]", logged)
+        self.assertIn("heading missing", logged)
+
+    def test_daily_readers_agree_on_real_numbered_sessions(self):
+        from vaultctl import daily_context
+        _, path = self.daily()
+        note = self.vault.path(path)
+        extra = ("\n## Session examples\n\n### Decisions Made\n- Not a real session.\n"
+                 "\n~~~md\n~~~still-inside\n## Session 77 example\n### Notes Touched\n- [[Ghost]]\n~~~\n")
+        note.write_bytes(note.read_bytes() + extra.encode())
+        before = note.read_bytes()
+        self.assertEqual(len(daily_context(self.vault, path)["sessions"]), 1)
+        self.assertEqual(len(recall.latest_daily(self.vault)["sessions"]), 1)
+        with patch.object(recall, "_today", return_value=dt.date(2026, 9, 6)):
+            report = recall.consolidate_context(self.vault, days=2)
+        self.assertEqual(report["sessions"], 1)
+        self.assertEqual(report["decisions"], [])
+        self.assertEqual(report["unresolved_links"], [])
+        self.assertEqual(note.read_bytes(), before)
+
     def test_eval_ranks_hits_reports_misses_and_stays_read_only(self):
         self.corpus()
         before = self.snapshot()
@@ -117,6 +164,59 @@ class RecallTests(Fixture):
         self.write("Machine Inventory.md", "\n# Machine Inventory\n\n- Nothing dated\n")
         report = recall.fact_freshness(self.vault)
         self.assertEqual(report["volatile_without_markers"][0]["path"], "Machine Inventory.md")
+
+    def test_invalid_calendar_days_cannot_hide_notes_or_move_the_mark(self):
+        self.write("Facts.md", "\n# Facts\n- Check this (as of February 30, 2026).\n")
+        self.daily(day="2026-12-30")
+        broken = self.vault.root / "01 - Daily Notes/2026-12-32.md"
+        broken.write_text(HEADER + "\n# Wrong day\n", encoding="utf-8")
+        self.assertEqual(recall.latest_daily(self.vault)["day"], "2026-12-30")
+        self.assertEqual(recall.fact_freshness(self.vault)["unparsed"][0]["marker"], "(as of February 30, 2026)")
+        with patch.object(recall, "_today", return_value=dt.date(2027, 1, 1)):
+            self.assertEqual(recall.consolidate_context(self.vault)["days_with_notes"], ["2026-12-30"])
+            for bad in ("2026-12-30oops", "2026-12-32", "20261230", "February 30, 2026"):
+                with self.subTest(bad=bad), self.assertRaises(core.VaultError):
+                    recall.mark_consolidated(self.vault, bad)
+        self.assertFalse((self.vault.state / "consolidation.json").exists())
+
+    def test_consolidation_orders_sessions_by_day_and_counts_one_touch_per_session(self):
+        self.write("Projects/Plan.md", "\n# Plan\n")
+        for day in ("2026-12-31", "2027-01-01"):
+            sections = dict(SECTIONS, **{"Notes Touched": ["[[Projects/Plan]]", "[[Projects/Plan.md|topic]]", "[[Plan]]"],
+                                        "Decisions Made": ["Decided on " + day]})
+            op = core.daily_operation(self.vault, day, "3:00 PM", "Review", sections, "astra", f"<!-- {day} -->")
+            self.vault.commit([op], "astra", "fixture")
+        before = self.snapshot()
+        with patch.object(recall, "_today", return_value=dt.date(2027, 1, 1)):
+            report = recall.consolidate_context(self.vault, days=2, note="Plan")
+            qualified = recall.consolidate_context(self.vault, days=2, note="Projects/Plan.md")
+        self.assertEqual(report["listed_sessions"], qualified["listed_sessions"])
+        self.assertEqual(report["sessions"], 2)
+        self.assertEqual([entry["item"] for entry in report["decisions"]], ["Decided on 2026-12-31", "Decided on 2027-01-01"])
+        self.assertEqual(report["unresolved_links"], [])
+        self.assertEqual([row["sessions"] for row in report["touched_notes"]], [2])
+        self.assertEqual(report["touched_notes"][0]["refs"], report["listed_sessions"])
+        self.assertEqual(before, self.snapshot())
+
+    def test_consolidation_requires_a_path_to_choose_between_duplicate_handoffs(self):
+        for name, day in (("A", "2026-01-01"), ("B", "2026-03-02")):
+            self.write(name + "/Plan.md", "\n# Plan\n\n~~~\n_Last updated: 2020-01-01_\n~~~\n"
+                       f"## Handoff\n_Last updated: {day}_\n")
+        with self.assertRaisesRegex(core.VaultError, "ambiguous"):
+            recall.note_start(self.vault, "Plan")
+        self.assertEqual(recall.note_start(self.vault, "B/Plan.md"), dt.date(2026, 3, 2))
+
+    def test_session_brief_honors_small_byte_caps_and_skips_example_tasks(self):
+        self.write("VAULT-INDEX.md", "\n# Index\n")
+        self.write("Active Priorities.md", "\n# Priorities\n\n~~~md\n## Active Now\n- Example\n~~~\n"
+                   "## Active Now\n- Read notes\n~~~md\n- Example\n~~~\n## Later\n- Other\n")
+        self.assertEqual(recall.active_now(self.vault), ["Read notes"])
+        for limit in (0, 1, 2, 3, 6, 7, 18, 100):
+            with self.subTest(limit=limit):
+                clipped = recall._clip_to("🐛" * 200, limit)
+                self.assertLessEqual(len(clipped.encode()), limit)
+                self.assertNotIn("\ufffd", clipped)
+                self.assertLessEqual(len(recall.session_brief(self.vault, cap=limit).encode()), limit)
 
     def drift_vault(self, marker):
         def note(rel, text):

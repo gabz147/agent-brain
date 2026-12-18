@@ -42,15 +42,39 @@ python vaultctl.py fact-freshness [--max-age-days 90]
 python vaultctl.py session-brief
 ```
 
-Use `--source claude` for Claude sessions. The flag form is for any agent without a transcript; its receipt is marked `attested`. See the vault's `Vault Workflow Contract.md` for JSON formats and restore. A concurrent hash mismatch requires fresh reads and a rebuilt operation; never overwrite the other writer's edit. Existing daily sessions are immutable.
+Both transcript and attested checkpoints accept summary flags or JSON. Use `--source claude`, `--source codex` or `--source antigravity` with the actual session transcript. Without a transcript, give the agent ID and runtime `--model`; the receipt is marked `attested`. See the vault's `Vault Workflow Contract.md` for JSON formats and restore. A concurrent hash mismatch requires fresh reads and a rebuilt operation; never overwrite the other writer's edit. Existing daily sessions are immutable.
 
 ## Checkpoints
 
 Capture is live only. The agent writes each checkpoint in its own session through `checkpoint`; there is no background, scheduled or retrospective model capture. The earlier hourly drain (`VaultQueueDrain`, `drain-queue.ps1`, `vault_queue.py` and the SessionEnd enqueue hook) was removed because it spent the user's plan usage on unattended model runs while they were away. A session that ends without a checkpoint is not summarized automatically; checkpoint it later from its transcript if needed.
 
-`already_covered` needs a matching complete daily section; `trivial` needs source evidence and an honest reason. Exit 0, note names, timestamps, unrelated edits, and prose claims cannot certify success.
+`already_covered` needs a matching complete daily section. For a read-only turn, `--trivial 'Explained an existing result.'` and the JSON `{"disposition":"trivial","reason":"Explained an existing result."}` run the same checks, whether the JSON comes from stdin or `--input`. A nonblank reason and evidence are required. A write or durable command detected since the last verified checkpoint calls for a capture. Do not mix `--trivial` with summary fields or `--input`; `--summary` only shortens the output.
+
+For a single day, the smallest useful capture JSON looks like this:
+
+```json
+{
+  "days": [{
+    "topic": "Release checks",
+    "sections": {"What Got Done": ["Verified the build.", "Checked the release notes."]},
+    "open_next": "Confirm the release date."
+  }]
+}
+```
+
+Each section takes an array of single-line bullets, even for one item. For a turn crossing midnight, include one entry per source-local date with its `day` in `YYYY-MM-DD` form. Use `checkpoint-context` to see the available days and times. A JSON file supplies the whole proposal; do not combine `--input` with summary fields.
+
+Retry identical input in the same human turn to recover the original receipt. Verification output appended to the transcript does not extend the receipt’s byte ranges. Record later work with a new summary. If earlier source bytes changed, inspect the transcript and existing daily note before preparing another checkpoint.
+
+If a checkpoint stops partway through a note transaction, `resume <transaction-id>` finishes the prepared **note writes only**. Retry the original checkpoint in that turn to verify its receipt. While a transcript-bound write is pending, `state-v2/checkpoint-pending/` holds a digest, unit count and time, without transcript text. Keep that state with the transaction. If the original boundary cannot be verified, inspect the existing session rather than assuming coverage from an exit code, timestamp or note name.
 
 Upgrading from a release with the drain: the installer removes the retired SessionEnd hook entry. Remove an existing `VaultQueueDrain` task yourself (`Unregister-ScheduledTask -TaskName VaultQueueDrain`); left in place it can no longer start a model and only logs an error. Leftover queue/spool files can be deleted.
+
+## Reading continuity
+
+`recall-eval` checks headings on the ranked note itself. When several files share a name, give the folder in the expected target, for example `[[Projects/Plan#Signoff]]`. The optional `--record` log distinguishes a missing heading from a missing note.
+
+`consolidate-context --note "Projects/Plan"` reads sessions in date order and counts each linked note once per session. Specify a path if the note name is ambiguous. A filtered review does not advance the consolidation mark.
 
 ## Private runtime files
 
