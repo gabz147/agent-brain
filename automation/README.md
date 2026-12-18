@@ -31,6 +31,9 @@ python vaultctl.py find '<term>' '<second term>'
 python vaultctl.py stamp --model '<verified-runtime-id>'
 python vaultctl.py resume '<transaction-id>'
 python vaultctl.py snapshots [--prune --keep-days 30 [--apply]]
+python vaultctl.py snapshots --note 'Project/Plan.md'
+python vaultctl.py restore '<transaction-id>' 'Project/Plan.md' --expected-sha256 '<current hash>'
+python vaultctl.py restore '<transaction-id>' 'Project/Plan.md' --expect-missing --image after
 python vaultctl.py validate
 python vaultctl.py hygiene
 python vaultctl.py recall-eval [--record]
@@ -54,6 +57,31 @@ Upgrading from a release with the drain: the installer removes the retired Sessi
 Keep `state-v2/`, any legacy queue/spool files and journals, logs, toggles, lock files, and snapshots out of public source control. The repository ignores the default in-checkout state locations. Custom directories must also be private.
 
 `automation-state.json` with `paused: true` and scope `afk` pauses the scheduled audit; scope `all` also silences live Stop requests. Agent Pulse controls this toggle. Missing means unpaused; unreadable existing state defers scheduled work. It never discards data.
+
+## Snapshot retention
+
+`brain snapshots` inventories local backups. Preview with `brain snapshots --prune --keep-days 30`; add `--apply` only after review. Apply checks again under the writer lock, so its plan can differ from the preview. Use the same private state directory for all writers.
+
+Only older, committed transactions for this vault with a recognized manifest, an exact file list and matching hashes qualify. Retention starts when the transaction finishes, including after a delayed resume. Each note keeps its newest verified transaction and its latest restorable before-image, even after deletion and recreation. Multi-note transactions stay together. Unfinished and abandoned attempts stay put. Review `unverified` separately: an unknown, linked, damaged or foreign folder is neither a deletion candidate nor evidence that another backup is disposable. Size totals exclude unverified data.
+
+`removable` is a plan. On apply, `removed` counts whole folders removed, `removed_bytes` counts successful file removals (including partial cleanup), and `remaining` is the final inventory count. A cleanup or logging failure returns `needs_review` (CLI exit 2). Inspect `failed` before retrying; a partial folder will be retained as unverified. If a protected copy changes during cleanup, the report names it under `changed_protected` and retains affected fallback copies. A local snapshot is not a substitute for a separate backup.
+
+## Interrupted writes
+
+After a crash, `brain snapshots` and `brain hygiene` list unfinished transactions. A `prepared` transaction can already have changed some notes. Review conflicting edits first. `brain resume <transaction-id>` verifies the saved files before writing, skips notes already at the intended version, and refuses to overwrite later changes. If hygiene says to review the saved files, preserve that folder and check your independent backup before retrying.
+
+A rejected first attempt can be rebuilt under the same transaction id, signer and reason. The old attempt is preserved in a private `.abandoned-*` folder. These and any `.prepare-*` staging folders left by a hard stop are excluded from cleanup; inspect them manually.
+
+## Restore one note
+
+Start with `brain snapshots --note "Project/Plan.md"`. This read-only lookup lists verified versions newest first with their transaction IDs, image, time, size and hash. It never prints note bodies. A good image remains usable if a different file in that transaction is damaged. Check `unavailable` for damaged images and `brain snapshots` for folders whose manifests could not be verified.
+
+Confirm the note and version before restoring. Replace `TX` with its `transaction_id` and `HASH` with the returned `current_sha256`.
+
+- Existing note: `brain restore TX "Project/Plan.md" --expected-sha256 HASH` saves the current bytes and restores the bytes from **before** the selected change. A later edit blocks the restore. If the current file is unreadable as UTF-8, its raw bytes are preserved for manual recovery and never offered as a usable text version.
+- Missing note: `brain restore TX "Project/Plan.md" --expect-missing --image after` recreates the **result** of a committed change. This works even for the note's first creation. Use `--image before` for the prior version, when listed. Neither command replaces a file that reappears.
+
+`--image` defaults to `before`. `after` is only available for missing notes. On POSIX systems, safe recreation requires a filesystem that supports hard links; otherwise the operation fails rather than risk an overwrite.
 
 ## Optional extras
 

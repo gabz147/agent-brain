@@ -5,6 +5,7 @@ knowledge store. No provider calls or scheduled tasks are started by importing.
 """
 from __future__ import annotations
 
+import codecs
 import contextlib
 import datetime as dt
 import hashlib
@@ -12,7 +13,8 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
+import stat
+import tempfile
 import time
 import uuid
 
@@ -400,7 +402,7 @@ def file_lock(path, timeout=15):
         handle.close()
 
 
-def atomic_bytes(path, data):
+def atomic_bytes(path, data, *, create_only=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
@@ -412,8 +414,20 @@ def atomic_bytes(path, data):
         # On Windows an editor, indexer or scanner can hold the target for a moment.
         for attempt in range(6):
             try:
-                os.replace(temp, path)
+                if create_only:
+                    # Atomic no-clobber publication, even against an editor outside our lock.
+                    # Windows rename refuses an existing destination; POSIX rename would replace it.
+                    if os.name == "nt":
+                        os.rename(temp, path)
+                    else:
+                        os.link(temp, path)
+                else:
+                    os.replace(temp, path)
                 break
+            except FileExistsError as exc:
+                if create_only:
+                    raise Conflict("Restore or resume target appeared before publication") from exc
+                raise
             except PermissionError:
                 if attempt == 5:
                     raise
@@ -435,6 +449,161 @@ def append_jsonl(path, data, state=DEFAULT_STATE):
             out.write((json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
             out.flush()
             os.fsync(out.fileno())
+
+
+SNAPSHOT_ID = re.compile(r"[A-Za-z0-9_-]{1,120}")
+SNAPSHOT_HASH = re.compile(r"[0-9a-f]{64}")
+
+
+def _snapshot_stat(path, *, directory=False):
+    """Reject links, junctions and non-regular files before opening any snapshot data."""
+    info = path.lstat()
+    plain = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+    if not plain or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise VaultError("Not a plain snapshot directory or file")
+    return info
+
+
+def _snapshot_object(pairs):
+    data = dict(pairs)
+    if len(pairs) != len(data):
+        raise VaultError("Duplicate snapshot manifest key")
+    return data
+
+
+def _read_snapshot(directory):
+    """Read a single bounded, ordinary manifest, never through a linked directory."""
+    path = directory / "manifest.json"
+    try:
+        _snapshot_stat(directory, directory=True)
+        info = _snapshot_stat(path)
+    except FileNotFoundError as exc:
+        raise VaultError("No such transaction or missing manifest: " + directory.name) from exc
+    if info.st_size > 2 * 1024 * 1024:
+        raise VaultError("Oversized snapshot manifest")
+    try:
+        data = json.loads(read_text(path), object_pairs_hook=_snapshot_object)
+    except (ValueError, RecursionError) as exc:
+        raise VaultError("Unreadable snapshot manifest") from exc
+    if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 2:
+        raise VaultError("Unknown snapshot format")
+    return data
+
+
+def _snapshot_record(vault, txid):
+    if not isinstance(txid, str) or not SNAPSHOT_ID.fullmatch(txid):
+        raise VaultError("Invalid snapshot id")
+    data = _read_snapshot(vault.backups / txid)
+    if data.get("root") != str(vault.root) or data.get("transaction_id") != txid:
+        raise VaultError("Snapshot belongs to another vault or transaction")
+    return data
+
+
+def snapshot_manifest(vault, txid):
+    """Recognize the writer's v2 format. Never guess ownership, file names or age."""
+    data = _snapshot_record(vault, txid)
+    _validate_snapshot(data)
+    return data
+
+
+def _snapshot_text(value):
+    # JSON permits escaped lone surrogates which the UTF-8 writer cannot emit or re-save.
+    return isinstance(value, str) and not re.search(r"[\ud800-\udfff]", value)
+
+
+def _validate_snapshot(data):
+    known = {"version", "transaction_id", "root", "time", "signer", "reason", "status", "files", "completed_at", "error"}
+    if data.keys() - known:
+        raise VaultError("Unknown snapshot manifest fields")
+    if (data.get("status") not in ("committed", "prepared", "interrupted", "abandoned")
+            or not _snapshot_text(data.get("signer")) or not _snapshot_text(data.get("reason"))
+            or not _snapshot_text(data.get("error", ""))):
+        raise VaultError("Unknown snapshot status or identity")
+    for field in ("time", "completed_at"):
+        if field == "completed_at" and field not in data and data["status"] != "committed":
+            continue
+        value = data.get(field)
+        if not isinstance(value, str) or not ISO_TIME.fullmatch(value):
+            raise VaultError("Invalid snapshot timestamp")
+        try:
+            parse_note_time(value)
+        except ValueError as exc:
+            raise VaultError("Invalid snapshot timestamp") from exc
+
+    files = data.get("files")
+    if not isinstance(files, list) or not 1 <= len(files) <= 100:
+        raise VaultError("Invalid snapshot file list")
+    seen = set()
+    for i, item in enumerate(files):
+        if not isinstance(item, dict) or set(item) != {"path", "before", "after", "before_sha256", "after_sha256"}:
+            raise VaultError("Invalid snapshot file entry")
+        note = item["path"]
+        if not _snapshot_text(note) or "\0" in note or "\\" in note or note in seen:
+            raise VaultError("Invalid or duplicate snapshot note path")
+        path = Path(note)
+        if (path.as_posix() != note or path.anchor or re.match(r"^[A-Za-z]:", note)
+                or any(part.startswith(".") for part in path.parts) or path.suffix.lower() != ".md"):
+            raise VaultError("Invalid snapshot note path")
+        seen.add(note)
+        before, after = item["before_sha256"], item["after_sha256"]
+        if (item["before"] != f"{i}.before" or item["after"] != f"{i}.after"
+                or not isinstance(after, str) or not SNAPSHOT_HASH.fullmatch(after) or before == after
+                or (before is not None and (not isinstance(before, str) or not SNAPSHOT_HASH.fullmatch(before)))):
+            raise VaultError("Invalid snapshot file name or hash")
+
+
+def snapshot_time(manifest):
+    """A resumed transaction may finish long after its bytes were prepared."""
+    return manifest["completed_at"] if manifest["status"] == "committed" else manifest["time"]
+
+
+def _current_hash(path):
+    try:
+        return sha(path.read_bytes())
+    except FileNotFoundError:
+        return None
+
+
+def _snapshot_bytes(directory, entry, side):
+    path = directory / entry[side]
+    _snapshot_stat(path)
+    data = path.read_bytes()
+    if sha(data) != entry[side + "_sha256"]:
+        raise VaultError("Snapshot hash mismatch")
+    return data
+
+
+def _verified_size(path, digest, *, raw=False):
+    size = _snapshot_stat(path).st_size
+    actual = hashlib.sha256()
+    decoder = None if raw else codecs.getincrementaldecoder("utf-8")()
+    try:
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(128 * 1024), b""):
+                actual.update(block)
+                if decoder:
+                    decoder.decode(block)
+            if decoder:
+                decoder.decode(b"", final=True)
+    except UnicodeDecodeError as exc:
+        raise VaultError("Unreadable UTF-8 snapshot image") from exc
+    if actual.hexdigest() != digest:
+        raise VaultError("Snapshot hash mismatch")
+    return size
+
+
+def verify_snapshot(directory, manifest, *, exact=True, allow_raw_before=False):
+    """Check every payload and, for destructive operations, the exact flat layout."""
+    expected = {item[side]: item[side + "_sha256"] for side in ("after", "before")
+                for item in manifest["files"] if item[side + "_sha256"] is not None}
+    if exact and {p.name for p in directory.iterdir()} != expected.keys() | {"manifest.json"}:
+        raise VaultError("Unexpected or missing snapshot files")
+    # Recovery can preserve a damaged current file byte-for-byte. It is not a
+    # usable text restore point and must not displace an older good copy at prune.
+    sizes = {name: _verified_size(directory / name, digest, raw=allow_raw_before and name.endswith(".before"))
+             for name, digest in expected.items()}
+    sizes["manifest.json"] = _snapshot_stat(directory / "manifest.json").st_size
+    return sizes
 
 
 class Vault:
@@ -477,86 +646,132 @@ class Vault:
         if signer in SCHEMA["legacy_signatures"] and not restore:
             raise VaultError("New writes require the runtime model signature")
         txid = transaction_id or (now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex)
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", txid):
+        if not isinstance(txid, str) or not SNAPSHOT_ID.fullmatch(txid):
             raise VaultError("Invalid transaction id")
-        manifest_path = self.backups / txid / "manifest.json"
+        directory = self.backups / txid
         with file_lock(self.state / "locks" / "commits.lock"):
-            manifest = json.loads(read_text(manifest_path)) if manifest_path.exists() else None
-            if manifest is not None and manifest.get("status") == "abandoned":
-                # Nothing of that attempt reached the vault: prepare again from the current notes.
-                shutil.rmtree(manifest_path.parent, ignore_errors=True)
-                manifest = None
-            if manifest is not None:
-                if manifest.get("root") != str(self.root):
-                    raise VaultError("Transaction belongs to a different vault")
-                if manifest.get("signer") != signer or manifest.get("reason") != reason:
+            previous = None
+            if os.path.lexists(directory):
+                previous = snapshot_manifest(self, txid)
+                if previous["signer"] != signer or previous["reason"] != reason:
                     raise VaultError("Transaction identity does not match the prepared commit")
-                if manifest.get("status") == "committed":
-                    return {"status": "committed", "transaction_id": txid, "files": manifest.get("files", [])}
-                # Resume a partial commit from immutable prepared bytes. Do not
-                # re-run a model or apply a newly generated append on retry.
-                prepared = manifest["files"]
-            else:
-                try:
-                    prepared = self._prepare(operations, signer, restore, manifest_path.parent)
-                except Exception:
-                    # A refused operation leaves no half-written snapshot folder behind.
-                    shutil.rmtree(manifest_path.parent, ignore_errors=True)
-                    raise
+                if previous["status"] != "abandoned":
+                    return self._finish(previous)
+
+            # Prepare in a private staging area. A refusal must never erase an existing
+            # folder, even if its name happens to match the requested transaction id.
+            self.backups.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=self.backups, prefix=".prepare-") as temp:
+                stage = Path(temp) / "snapshot"
+                prepared = self._prepare(operations, signer, restore, stage)
                 if not prepared:
                     return {"status": "unchanged", "files": [], "transaction_id": None}
                 manifest = {"version": 2, "transaction_id": txid, "root": str(self.root), "time": now().isoformat(),
                             "signer": signer, "reason": reason, "status": "prepared", "files": prepared}
-                atomic_json(manifest_path, manifest)
-            try:
-                # Validate all expected versions before applying any member.
-                for entry in prepared:
-                    path = self.path(entry["path"])
-                    actual = sha(path.read_bytes()) if path.exists() else None
-                    if actual not in (entry["before_sha256"], entry["after_sha256"]):
-                        raise Conflict("Concurrent edit detected: " + entry["path"])
-                for entry in prepared:
-                    path = self.path(entry["path"])
-                    actual = sha(path.read_bytes()) if path.exists() else None
-                    if actual == entry["after_sha256"]:
-                        continue
-                    if actual != entry["before_sha256"]:
-                        raise Conflict("Concurrent edit detected before replace")
-                    after = (manifest_path.parent / entry["after"]).read_bytes()
-                    if sha(after) != entry["after_sha256"]:
-                        raise VaultError("Prepared snapshot hash mismatch")
+                _validate_snapshot(manifest)
+                atomic_json(stage / "manifest.json", manifest)
+                if _read_snapshot(stage) != manifest:
+                    raise VaultError("Prepared snapshot manifest changed")
+                verify_snapshot(stage, manifest, allow_raw_before=restore)
+                self._publish_snapshot(stage, directory, previous)
+            return self._finish(manifest, fresh=True, restoring=restore)
+
+    def _publish_snapshot(self, stage, directory, previous):
+        archived = None
+        if previous is not None:
+            # Older writers could mislabel a partial write as abandoned. Preserve
+            # those bytes on an explicit same-id retry rather than deleting them.
+            if snapshot_manifest(self, directory.name) != previous:
+                raise Conflict("Abandoned snapshot changed during preparation")
+            verify_snapshot(directory, previous)
+            archived = self.backups / (".abandoned-" + uuid.uuid4().hex)
+            directory.rename(archived)
+        if os.path.lexists(directory):
+            raise Conflict("Snapshot directory already exists")
+        try:
+            stage.rename(directory)
+        except OSError:
+            if archived is not None and not os.path.lexists(directory):
+                archived.rename(directory)
+            raise
+
+    def _snapshot_target(self, relative):
+        path = self.path(relative)
+        if path.relative_to(self.root).as_posix() != relative:
+            raise Conflict("Snapshot note now resolves to a different target: " + relative)
+        return path
+
+    def _finish(self, manifest, *, fresh=False, restoring=False):
+        """Apply one prepared transaction while holding commits.lock. A retry never re-prepares it."""
+        txid, prepared = manifest["transaction_id"], manifest["files"]
+        directory = self.backups / txid
+        receipt = {"status": "committed", "transaction_id": txid, "files": prepared}
+        if manifest["status"] == "committed":
+            return receipt
+        if manifest["status"] == "abandoned":
+            raise VaultError("Abandoned transaction; review the current notes and rebuild the commit")
+        if not fresh:
+            # Check every before and after image before applying even the first member.
+            # Unrelated files left by a crash are neither required nor removed by resume.
+            verify_snapshot(directory, manifest, exact=False, allow_raw_before=True)
+
+        # A prior process may have died after replace but before recording progress.
+        # An editor can then change the note again; zero matching hashes proves nothing.
+        may_have_written = not fresh
+        try:
+            for entry in prepared:
+                actual = _current_hash(self._snapshot_target(entry["path"]))
+                if actual not in (entry["before_sha256"], entry["after_sha256"]):
+                    raise Conflict("Concurrent edit detected: " + entry["path"])
+            for entry in prepared:
+                path = self._snapshot_target(entry["path"])
+                actual = _current_hash(path)
+                if actual == entry["after_sha256"]:
+                    if restoring and entry["before_sha256"] is None:
+                        raise Conflict("Restore target already exists")
+                    continue
+                if actual != entry["before_sha256"]:
+                    raise Conflict("Concurrent edit detected before replace")
+                after = _snapshot_bytes(directory, entry, "after")
+                may_have_written = True
+                if entry["before_sha256"] is None and (restoring or not fresh):
+                    atomic_bytes(path, after, create_only=True)
+                else:
                     atomic_bytes(path, after)
-                    if sha(path.read_bytes()) != entry["after_sha256"]:
-                        raise Conflict("Write verification failed")
-                manifest["status"] = "committed"
-                manifest["completed_at"] = now().isoformat()
-                atomic_json(manifest_path, manifest)
-                return {"status": "committed", "transaction_id": txid, "files": prepared}
-            except Exception as exc:
-                applied = 0
-                for entry in prepared:
-                    try:
-                        target = self.root / entry["path"]
-                        applied += (sha(target.read_bytes()) if target.exists() else None) == entry["after_sha256"]
-                    except OSError:
-                        pass
-                # Nothing written means nothing to resume; once any member was written, never downgrade to abandoned.
-                was_interrupted = manifest.get("status") == "interrupted"
-                manifest["status"] = "interrupted" if (applied or was_interrupted) else "abandoned"
-                manifest["error"] = f"{type(exc).__name__}: {exc}"[:400]
-                atomic_json(manifest_path, manifest)
-                if not applied and not was_interrupted:
-                    raise
-                kind = Conflict if isinstance(exc, Conflict) else VaultError
-                raise kind(f"Commit {txid} stopped after {applied} of {len(prepared)} notes ({type(exc).__name__}: {exc}). "
-                           f"Those notes are written; finish the rest with `vaultctl.py resume {txid}`") from exc
+                if _current_hash(path) != entry["after_sha256"]:
+                    raise Conflict("Write verification failed")
+            manifest.pop("error", None)
+            manifest.update(status="committed", completed_at=now().isoformat())
+            atomic_json(directory / "manifest.json", manifest)
+            return receipt
+        except Exception as exc:
+            matched = 0
+            for entry in prepared:
+                try:
+                    matched += _current_hash(self._snapshot_target(entry["path"])) == entry["after_sha256"]
+                except (OSError, VaultError):
+                    may_have_written = True
+            interrupted = may_have_written or matched > 0
+            manifest.pop("completed_at", None)
+            manifest["status"] = "interrupted" if interrupted else "abandoned"
+            manifest["error"] = f"{type(exc).__name__}: {exc}"[:400]
+            try:
+                atomic_json(directory / "manifest.json", manifest)
+            except OSError as error:
+                raise VaultError(f"Commit {txid} stopped; could not record its status. "
+                                 f"Review the notes before `vaultctl.py resume {txid}`") from error
+            if not interrupted:
+                raise
+            kind = Conflict if isinstance(exc, Conflict) else VaultError
+            raise kind(f"Commit {txid} stopped after {matched} of {len(prepared)} notes matched the prepared bytes "
+                       f"({type(exc).__name__}: {exc}). Review conflicts before `vaultctl.py resume {txid}`") from exc
 
     def _prepare(self, operations, signer, restore, directory):
         """Validate every operation and snapshot its before/after bytes; nothing in the vault changes here."""
         prepared = []
         seen = set()
         for op in operations:
-            path = self.path(op["path"])
+            path = self._snapshot_target(op["path"]) if restore else self.path(op["path"])
             rel = path.relative_to(self.root).as_posix()
             if rel in seen:
                 raise VaultError("Duplicate operation path")
@@ -565,7 +780,7 @@ class Vault:
             expected = op.get("expected_sha256")
             if expected != (sha(before) if before is not None else None):
                 raise Conflict("File changed before commit: " + rel)
-            old = before.decode("utf-8-sig") if before is not None else ""
+            old = before.decode("utf-8-sig") if before is not None and not (restore and "content" in op) else ""
             formatting_time = op.get("format_updated") is True
             if formatting_time:
                 if restore or before is None or set(op) != {"path", "expected_sha256", "format_updated"}:
@@ -614,55 +829,98 @@ class Vault:
             atomic_bytes(directory / entry["after"], after)
         return prepared
 
-    def unfinished(self):
-        """Transactions whose notes were only partly written (`interrupted`) or never applied after a crash (`prepared`)."""
-        found = []
-        if not self.backups.is_dir():
-            return found
-        for entry in os.scandir(self.backups):
-            try:
-                if not entry.is_dir():
+    def _snapshot_records(self):
+        """Only locally owned manifests. Keep unrelated folders out of note-level lookups."""
+        try:
+            entries = os.scandir(self.backups)
+        except FileNotFoundError:
+            return
+        with entries:
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        yield Path(entry.path), _snapshot_record(self, entry.name)
+                except (OSError, VaultError):
                     continue
-                manifest = json.loads(read_text(Path(entry.path) / "manifest.json"))
-            except (OSError, ValueError):
+
+    def unfinished(self):
+        """Both prepared and interrupted transactions may have reached the vault before a stop."""
+        found = []
+        for directory, manifest in self._snapshot_records():
+            if manifest.get("status") not in ("interrupted", "prepared"):
                 continue
-            if manifest.get("status") in ("interrupted", "prepared") and manifest.get("root") == str(self.root):
-                found.append({"transaction_id": manifest.get("transaction_id") or entry.name, "status": manifest["status"],
-                              "time": manifest.get("time"), "reason": manifest.get("reason"),
-                              "notes": [item["path"] for item in manifest.get("files", [])]})
-        return sorted(found, key=lambda row: str(row["time"]))
+            row = {"transaction_id": directory.name, "status": manifest["status"], "time": None, "reason": None, "notes": []}
+            try:
+                _validate_snapshot(manifest)
+                row.update(time=manifest["time"], reason=manifest["reason"], notes=[item["path"] for item in manifest["files"]])
+                verify_snapshot(directory, manifest, exact=False, allow_raw_before=True)
+            except (OSError, VaultError) as exc:
+                row["problem"] = str(exc) if isinstance(exc, VaultError) else type(exc).__name__
+            found.append(row)
+        return sorted(found, key=lambda row: (str(row["time"]), row["transaction_id"]))
+
+    def restore_points(self, relative_path):
+        """Read-only lookup. Verify only the requested payloads and return metadata, never contents."""
+        path = self.path(relative_path)
+        rel = path.relative_to(self.root).as_posix()
+        current = _current_hash(path)
+        versions, unavailable = [], []
+        for directory, manifest in self._snapshot_records():
+            try:
+                _validate_snapshot(manifest)
+            except VaultError:
+                continue
+            if current is None and manifest["status"] != "committed":
+                continue
+            entry = next((item for item in manifest["files"] if item["path"] == rel), None)
+            if not entry:
+                continue
+            for image in ("after", "before") if current is None else ("before",):
+                digest = entry[image + "_sha256"]
+                if digest is None:
+                    continue
+                item = {"transaction_id": directory.name, "time": snapshot_time(manifest),
+                        "status": manifest["status"], "image": image}
+                try:
+                    size = _verified_size(directory / entry[image], digest)
+                except (OSError, VaultError) as exc:
+                    item["reason"] = str(exc) if isinstance(exc, VaultError) else type(exc).__name__
+                    unavailable.append(item)
+                else:
+                    versions.append({**item, "sha256": digest, "bytes": size})
+        for rows in (versions, unavailable):
+            rows.sort(key=lambda item: (parse_note_time(item["time"]), item["transaction_id"]), reverse=True)
+        return {"outcome": "report", "path": rel, "current_sha256": current, "versions": versions, "unavailable": unavailable}
 
     def resume(self, transaction_id):
-        """Finish a partly written transaction from its prepared bytes; a concurrent edit still stops it."""
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", transaction_id):
-            raise VaultError("Invalid transaction id")
-        manifest_path = self.backups / transaction_id / "manifest.json"
-        if not manifest_path.exists():
-            raise VaultError("No such transaction: " + transaction_id)
-        manifest = json.loads(read_text(manifest_path))
-        if manifest.get("status") == "committed":
-            return {"status": "committed", "transaction_id": transaction_id, "files": manifest.get("files", [])}
-        if manifest.get("status") == "abandoned" or not manifest.get("files"):
-            raise VaultError("Nothing of that transaction was written; rebuild the commit from the current notes")
-        # The manifest exists, so commit applies its prepared bytes and prepares nothing new.
-        return self.commit([{"path": manifest["files"][0]["path"]}], manifest["signer"], manifest["reason"], transaction_id, restore=True)
+        """Finish a transaction from its immutable prepared bytes, never from new instructions."""
+        with file_lock(self.state / "locks" / "commits.lock"):
+            return self._finish(snapshot_manifest(self, transaction_id))
 
-    def restore(self, snapshot_id, relative_path, expected_sha256):
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", snapshot_id):
-            raise VaultError("Invalid snapshot id")
-        manifest_path = self.backups / snapshot_id / "manifest.json"
-        manifest = json.loads(read_text(manifest_path))
-        if manifest.get("root") != str(self.root):
-            raise VaultError("Snapshot belongs to another vault")
-        rel = self.path(relative_path).relative_to(self.root).as_posix()
-        entry = next((x for x in manifest["files"] if x["path"] == rel), None)
-        if not entry or entry["before_sha256"] is None:
-            raise VaultError("Snapshot has no prior version; restore never deletes notes")
-        old = (manifest_path.parent / entry["before"]).read_bytes()
-        if sha(old) != entry["before_sha256"]:
-            raise VaultError("Snapshot hash mismatch")
-        return self.commit([{"path": rel, "expected_sha256": expected_sha256, "content": old.decode("utf-8")}],
-                           "human", "Explicit restore from " + snapshot_id, restore=True)
+    def restore(self, snapshot_id, relative_path, expected_sha256, *, image="before"):
+        if image not in ("before", "after"):
+            raise VaultError("Unknown snapshot image")
+        if image == "after" and expected_sha256 is not None:
+            raise VaultError("--image after requires --expect-missing")
+        # A single verified image can still rescue a note in a damaged transaction.
+        with file_lock(self.state / "locks" / "commits.lock"):
+            manifest = snapshot_manifest(self, snapshot_id)
+            rel = self.path(relative_path).relative_to(self.root).as_posix()
+            if expected_sha256 is None:
+                if manifest["status"] != "committed":
+                    raise VaultError("Recreating a missing note requires a committed snapshot")
+                if os.path.lexists(self.root / str(relative_path).replace("\\", "/")):
+                    raise Conflict("Expected the restore target to be missing")
+            entry = next((x for x in manifest["files"] if x["path"] == rel), None)
+            if not entry or entry[image + "_sha256"] is None:
+                raise VaultError("Snapshot has no matching version; restore never deletes notes")
+            old = _snapshot_bytes(self.backups / snapshot_id, entry, image)
+        reason = "Explicit restore from " + snapshot_id + (" (after)" if image == "after" else "")
+        try:
+            content = old.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise VaultError("Unreadable UTF-8 snapshot image") from exc
+        return self.commit([{"path": rel, "expected_sha256": expected_sha256, "content": content}], "human", reason, restore=True)
 
 
 def daily_path(day):
