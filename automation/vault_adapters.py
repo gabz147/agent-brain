@@ -9,6 +9,7 @@ import shutil
 
 HERE = Path(__file__).resolve().parent
 ADAPTERS = HERE / "adapters"
+NATIVE_NAME = "brain-native.exe" if os.name == "nt" else "brain-native"
 START, END = "<!-- SHARED VAULT RULES START -->", "<!-- SHARED VAULT RULES END -->"
 BLOCK = re.compile(re.escape(START) + r".*?" + re.escape(END), re.S)
 SKILLS = ("obsidian-vault", "handoff", "source-to-vault")

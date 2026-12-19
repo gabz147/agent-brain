@@ -7,13 +7,17 @@ shared writer with the `automation` signature.
 from __future__ import annotations
 
 import datetime as dt
+from functools import cache
 import json
 from pathlib import Path
 import re
+import subprocess
 
-from vault_core import (MONTHS, VaultError, atomic_json, format_note_time, frontmatter, is_daily, iso_normalize,
-                        now, read_text)
+from vault_adapters import NATIVE_NAME
+from vault_core import (HERE, MONTHS, VaultError, atomic_json, brain_config, format_note_time, frontmatter, is_daily,
+                        iso_normalize, now, read_text)
 
+NATIVE = HERE / NATIVE_NAME
 EVAL_NOTE = "10 - Resources/Recall Eval.md"
 MISS_LOG = "00 - Inbox/Retrieval Misses.md"
 VOLATILE_NOTES = ("Machine Inventory.md",)
@@ -119,12 +123,14 @@ def _note_matches(rel, target):
     return ("/" + _link_key(rel)).endswith("/" + _link_key(target))
 
 
-def score_note(stem, text, terms):
-    """Mirror the contract's retrieval order: filename, then headings/links, then body."""
-    name = stem.lower()
-    lowered = text.lower()
+def _fields(stem, text):
     headings = "\n".join(line for _, line in unfenced_lines(text) if line.startswith("#")).lower()
     links = " ".join(WIKILINK.findall(text)).lower()
+    return stem.lower(), headings, links, text.lower()
+
+
+def _score(name, headings, links, lowered, terms):
+    """Mirror the contract's retrieval order: filename, then headings/links, then body."""
     score = 0
     for term in terms:
         if term in name:
@@ -137,10 +143,63 @@ def score_note(stem, text, terms):
     return score
 
 
+def score_note(stem, text, terms):
+    # A single ASCII word cannot span the spaces or newlines between joined links or headings.
+    if len(terms) == 1:
+        term = terms[0]
+        if term.isascii() and " " not in term and "\n" not in term and term not in text.lower():
+            return 8 if term in stem.lower() else 0
+    return _score(*_fields(stem, text), terms)
+
+
+def _ranked(rows):
+    return sorted((row for row in rows if row[0]), key=lambda row: (-row[0], len(row[1])))
+
+
 def rank_notes(corpus, terms):
-    """(score, path, stem) for every scoring note, best first; the one ranking `find` returns and `recall-eval` measures."""
-    ranked = sorted(((score_note(stem, text, terms), rel, stem) for stem, rel, text in corpus), key=lambda row: (-row[0], len(row[1])))
-    return [row for row in ranked if row[0] > 0]
+    """Reference ranking for an in-memory corpus of (stem, relative path, text)."""
+    return _ranked((score_note(stem, text, terms), rel, stem) for stem, rel, text in corpus)
+
+
+def _native_scores(files, queries):
+    # Only a sibling of the installed controller may score notes. Never search PATH or the vault.
+    if not files or not NATIVE.is_file() or NATIVE.is_symlink() or brain_config().get("native") is not True:
+        return None
+    # Python and Rust can bundle different Unicode case tables.
+    if any(not term.isascii() for terms in queries for term in terms):
+        return None
+    request = json.dumps([queries, [(path.stem.lower(), str(path)) for path in files.values()]])
+    try:
+        result = subprocess.run([str(NATIVE), "rank-v1"], input=request.encode(), capture_output=True,
+                                check=True, timeout=30)
+        rows = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if (isinstance(rows, list) and len(rows) == len(files)
+            and all(isinstance(row, list) and len(row) == len(queries)
+                    and all(type(n) is int and 0 <= n <= 17 * len(q) for n, q in zip(row, queries))
+                    for row in rows)):
+        return rows
+    return None
+
+
+def _rank_files(files, queries):
+    """Score each note once for a batch. Both engines use the same scope and stable tie-break."""
+    read = cache(read_text)
+    # shortcut: note count estimates work, remeasure if typical note sizes or launch costs change.
+    minimum = 128 if len(queries) == 1 else 64
+    rows = _native_scores(files, queries) if len(files) >= minimum else None
+    if rows is None:
+        if len(queries) == 1:
+            corpus = ((path.stem, rel, read(path)) for rel, path in files.items())
+            return [rank_notes(corpus, queries[0])], read
+        rows = []
+        for path in files.values():
+            fields = _fields(path.stem, read(path))
+            rows.append([_score(*fields, terms) for terms in queries])
+    ranks = [_ranked((row[i], rel, path.stem) for (rel, path), row in zip(files.items(), rows))
+             for i in range(len(queries))]
+    return ranks, read
 
 
 def find_notes(vault, terms, top=8, daily=False, archive=False, lines=3):
@@ -151,7 +210,7 @@ def find_notes(vault, terms, top=8, daily=False, archive=False, lines=3):
     terms = [term.strip().lower() for term in terms if term.strip()]
     if not terms:
         raise VaultError("find needs at least one search term")
-    corpus = []
+    files = {}
     for path in sorted(vault.root.rglob("*.md")):
         rel = path.relative_to(vault.root)
         if any(part.startswith(".") for part in rel.parts):
@@ -159,17 +218,16 @@ def find_notes(vault, terms, top=8, daily=False, archive=False, lines=3):
         rel = rel.as_posix()
         if is_daily(path) != daily or (rel.startswith(ARCHIVE_PREFIX) and not archive):
             continue
-        corpus.append((path.stem, rel, read_text(path)))
-    texts = {rel: text for _, rel, text in corpus}
-    ranked = rank_notes(corpus, terms)
+        files[rel] = path
+    (ranked,), read = _rank_files(files, [terms])
     results = []
     for score, rel, _ in ranked[:max(top, 1)]:
-        hits = [{"line": number, "text": _clip(line)} for number, line in enumerate(texts[rel].splitlines(), 1)
+        hits = [{"line": number, "text": _clip(line)} for number, line in enumerate(read(files[rel]).splitlines(), 1)
                 if any(term in line.lower() for term in terms)]
         results.append({"path": rel, "score": score, "matching_lines": len(hits), "hits": hits[:lines]})
     return {"outcome": "found" if results else "none", "terms": terms,
             "scope": ("daily notes" if daily else "live notes") + (" and Archive" if archive else ""),
-            "notes_scanned": len(corpus), "notes_matching": len(ranked), "results": results,
+            "notes_scanned": len(files), "notes_matching": len(ranked), "results": results,
             "next": "These are locators, not evidence: read the chosen note in full before relying on it."}
 
 
@@ -181,12 +239,12 @@ def recall_eval(vault, top_k=5, record=False):
     cases = load_eval(info["text"])
     if not cases:
         raise VaultError("Eval note has no | question | [[expected note]] | terms | rows")
-    corpus = [(path.stem, rel, read_text(path)) for path, rel in _live_notes(vault) if rel != EVAL_NOTE and not is_daily(path)]
+    files = {rel: path for path, rel in _live_notes(vault) if rel != EVAL_NOTE and not is_daily(path)}
+    rankings, read = _rank_files(files, [case["terms"] for case in cases])
     results = []
-    for case in cases:
-        ranked = rank_notes(corpus, case["terms"])
-        candidates = {rel: text for _, rel, text in corpus if _note_matches(rel, case["expected"])}
-        hits = {rel for rel, text in candidates.items() if not case["heading"] or has_heading(text, case["heading"])}
+    for case, ranked in zip(cases, rankings):
+        candidates = {rel for rel in files if _note_matches(rel, case["expected"])}
+        hits = {rel for rel in candidates if not case["heading"] or has_heading(read(files[rel]), case["heading"])}
         # If the requested heading is absent, still show the note's rank for diagnosis.
         rank = next((i for i, (_, rel, _) in enumerate(ranked, 1) if rel in (hits or candidates)), None)
         missing_heading = bool(case["heading"]) and not hits
@@ -503,12 +561,14 @@ def recent_hook_errors(automation_dir, days=HOOK_ERROR_DAYS):
     count = 0
     for line in read_text(path).splitlines():
         try:
-            at = dt.datetime.fromisoformat(iso_normalize(json.loads(line)["at"]))
+            stamp = json.loads(line)["at"]
+            at = (dt.datetime.fromtimestamp(stamp, dt.timezone.utc) if type(stamp) is int
+                  else dt.datetime.fromisoformat(iso_normalize(stamp)))
             if at.tzinfo is None:
                 at = at.astimezone()
             if at >= since:
                 count += 1
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, OSError, OverflowError):
             continue
     return count
 

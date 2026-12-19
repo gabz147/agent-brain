@@ -42,3 +42,6 @@ __pycache__/
 Thumbs.db
 desktop.ini
 dist/
+native/target/
+automation/brain-native
+automation/brain-native.exe
