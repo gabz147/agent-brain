@@ -85,6 +85,46 @@ Provide `--vault "/path/to/Brain"` for a custom vault. Use
 `--home "/path/to/test home"` only for an isolated fixture. Native client downloads
 are disabled for another home so tests cannot install software into your account.
 
+## Optional Rust helper
+
+Python handles the normal installation. To enable the helper, use a trusted checkout
+and build it from the repository root with stable Rust and Cargo.
+
+```sh
+cargo build --locked --release --manifest-path native/Cargo.toml
+```
+
+Run the wizard with the resulting executable. On Windows use
+`python install.py --wizard --native native/target/release/brain-native.exe`.
+On macOS or Linux use
+`python3 install.py --wizard --native native/target/release/brain-native`.
+
+You can also download the matching OS and CPU artifact from a successful
+[main build](https://github.com/gabz147/agent-brain/actions/workflows/check.yml?query=branch%3Amain).
+Extract it, run `chmod +x ./brain-native` on macOS or Linux, and pass the
+extracted file's path to `--native`. Use the same revision as your checkout.
+Setup runs the file with `--version` during preview. Verify its origin before
+supplying the path. The version check only confirms protocol compatibility.
+
+- For `find` and `recall-eval`, Python selects the notes and sends their paths
+  and search terms to the local helper. Rust reads the files and returns scores.
+  Python sorts results and formats hits. No index is saved. A single query starts
+  the helper at 128 eligible notes and a batch at 64. Smaller scans, non-ASCII
+  queries and failed scoring calls use Python.
+- Claude Code's PreToolUse hook can approve a single existing code file directly.
+  Markdown, Obsidian settings, new files, multi-file edits and uncertain paths
+  go to the Python guard. These checks incur an extra process launch, as do checks
+  with an automation directory override in the environment. Post-edit validation,
+  logging, checkpoints and recovery stay in Python. Check any custom Windows audit
+  baseline after changing hook wiring.
+
+The executable lives beside `vaultctl.py`. Setup remembers the choice. To upgrade
+the helper, pass the new binary with `--native`. To switch back, run
+`python install.py --wizard --no-native` (use `python3` on macOS/Linux), include
+Claude Code if installed, and restart your clients. This restores Python hooks
+and leaves the disabled binary in place. Keep the file until the hook change
+is complete. Review any custom workflow differences before approving replacement.
+
 ## Installed locations
 
 | Location | Content |
