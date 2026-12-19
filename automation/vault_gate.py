@@ -16,13 +16,9 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.parse
-import urllib.request
 
 from vault_core import (DEFAULT_AUTOMATION, HERE, SCHEMA, Vault, VaultError, append_jsonl, atomic_json, file_lock,
                         frontmatter, is_daily, iso_normalize, now, read_text, sha, validate)
-from vault_hooks import durable_command, transcript_delta
-from vault_sources import source_key, verified_receipts
 
 PREFIX = "Vault checkpoint requested for session "
 WINDOW_MS = 10 * 60 * 1000  # one request per session per ten minutes
@@ -36,6 +32,9 @@ def _resolve_workspace_entry(entry):
         return None
     raw = entry.strip()
     if raw.lower().startswith("file://"):
+        import urllib.parse
+        import urllib.request
+
         parsed = urllib.parse.urlparse(raw)
         path_part = urllib.request.url2pathname(parsed.path or "")
         if parsed.netloc and parsed.netloc.lower() != "localhost":
@@ -136,6 +135,8 @@ def _normalize_payload(payload):
 
 
 def _key(agent, payload):
+    from vault_sources import source_key
+
     payload = _normalize_payload(payload)
     session = payload.get("session_id")
     return (source_key(agent, str(session)), str(session)) if session else (None, None)
@@ -357,6 +358,8 @@ def post_tool(vault, agent, payload, extractors, shell_log=False):
     if tool == "Bash" and isinstance(command, str):
         if not shell_log:
             return ""
+        from vault_hooks import durable_command
+
         durable = any(durable_command(piece) for piece in re.split(r"[;\n]|&&|\|\|", command) if piece.strip())
     elif not paths:
         paths = recent_vault_writes(vault)
@@ -419,6 +422,9 @@ def controller_commits_since(vault, since):
 
 def stop(vault, agent, payload, current_ms=None, directory=DEFAULT_AUTOMATION, transcript_adapter=None):
     """The checkpoint request text when this session has an unrecorded delta, else ''."""
+    from vault_hooks import transcript_delta
+    from vault_sources import verified_receipts
+
     payload = _normalize_payload(payload)
     if os.environ.get("VAULT_AUTOMATION") == "1" or payload.get("stop_hook_active"):
         return ""

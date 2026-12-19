@@ -27,7 +27,7 @@ for stream in (sys.stdout, sys.stderr):
 REPO = Path(__file__).resolve().parent
 CONFIG_VERSION = 1
 sys.path.insert(0, str(REPO / "automation"))
-from vault_adapters import (SKILLS, SUPPORTED_STRATEGIES, detected, expand, installed_block,  # noqa: E402
+from vault_adapters import (NATIVE_NAME, SKILLS, SUPPORTED_STRATEGIES, detected, expand, installed_block,  # noqa: E402
                             instructions_path, is_installed, load, merge_block, render_block, render_file, skill_dirs)
 
 ADAPTERS = load(REPO / "automation/adapters")
@@ -175,7 +175,15 @@ def toml_bytes(data):
     return text.encode("utf-8")
 
 
-def installation(home, vault, replace=False, client="both"):
+def check_native(path):
+    if not path.is_file() or path.is_symlink() or (os.name == "nt" and path.suffix.lower() != ".exe"):
+        raise ValueError(f"Expected a regular brain-native executable at {path}")
+    check = subprocess.run([str(path), "--version"], stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=True)
+    if check.stdout.strip() != b"brain-native-v1":
+        raise ValueError(f"Incompatible brain-native executable: {path}")
+
+
+def installation(home, vault, replace=False, client="both", native=None):
     """Build the entire plan before writing; conflicting files require explicit replacement."""
     auto = automation_dir(home)
     files = {}
@@ -226,7 +234,18 @@ def installation(home, vault, replace=False, client="both"):
     add(auto / "FIRST-CHECKPOINT.md", (REPO / "FIRST-CHECKPOINT.md").read_bytes())
     for name in ("brain", "brain.cmd"):
         add(home / ".agent-brain/bin" / name, launcher_bytes(name, auto))
-    add(home / ".agent-brain/config.json", config_bytes(home, vault, {*clients, *installed_clients(home)}, read_config(home)), merge=True)
+    config = read_config(home)
+    helper = auto / NATIVE_NAME
+    if native is False:
+        config.pop("native", None)
+    elif native is not None:
+        source = native.expanduser().absolute()
+        check_native(source)
+        add(helper, source.read_bytes())
+        config["native"] = True
+    elif config.get("native") is True:
+        check_native(helper)
+    add(home / ".agent-brain/config.json", config_bytes(home, vault, {*clients, *installed_clients(home)}, config), merge=True)
     for name in clients:
         adapter = ADAPTERS[name]
         hooks = adapter["hooks"]
@@ -259,7 +278,8 @@ def installation(home, vault, replace=False, client="both"):
 
     formats = {ADAPTERS[name]["settings"]["format"]: ADAPTERS[name] for name in clients if ADAPTERS[name].get("settings")}
     if "claude-settings-json" in formats:
-        merge_claude(home, env, add, replace, formats["claude-settings-json"])
+        merge_claude(home, env, add, replace, formats["claude-settings-json"],
+                     helper if config.get("native") is True else None)
     if "codex-config-toml" in formats and tomllib is not None:
         target = expand(formats["codex-config-toml"]["settings"]["path"], home)
         original = target.read_text(encoding="utf-8-sig") if target.exists() else ""
@@ -320,7 +340,7 @@ def prune_retired_hooks(hooks):
             del hooks[event]
 
 
-def merge_claude(home, env, add, replace, adapter):
+def merge_claude(home, env, add, replace, adapter, helper=None):
     settings_path = expand(adapter["settings"]["path"], home)
     scripts = expand(adapter["hooks"]["scripts"], home) if adapter.get("hooks") else None
     settings = json.loads(settings_path.read_text(encoding="utf-8-sig")) if settings_path.exists() else {}
@@ -342,6 +362,9 @@ def merge_claude(home, env, add, replace, adapter):
         name = Path(hook["args"][0]).name
         hook["command"] = sys.executable if hook["command"] == "python" else shutil.which(hook["command"]) or hook["command"]
         hook["args"] = [str(scripts / name), *hook["args"][1:]]
+        if helper and hook["args"][1:] == ["claude", "PreToolUse"]:
+            hook["args"] = ["guard-v1", hook["command"], hook["args"][0]]
+            hook["command"] = str(helper)
         return name
     merge_hook_groups(hooks, snippet["hooks"], render, replace)
     add(settings_path, (json.dumps(settings, indent=2, ensure_ascii=False) + "\n").encode(), merge=True)
@@ -440,8 +463,8 @@ def merge_hook_groups(hooks, snippet, render, replace):
                 existing.append(entry)
 
 
-def install(home, vault, apply=False, replace=False, client="both"):
-    files = installation(home, vault, replace, client)
+def install(home, vault, apply=False, replace=False, client="both", native=None):
+    files = installation(home, vault, replace, client, native)
     migration = timestamp_migration(vault)
     if migration:
         print("PLAN  Update the contract's legacy timestamp schema rule through the shared writer: " + migration["path"])
@@ -469,6 +492,8 @@ def install(home, vault, apply=False, replace=False, client="both"):
             handle.write(data)
             temporary = Path(handle.name)
         try:
+            if target.name == NATIVE_NAME and os.name != "nt":
+                temporary.chmod(0o755)
             os.replace(temporary, target)
         finally:
             temporary.unlink(missing_ok=True)
@@ -624,6 +649,8 @@ def configured_vault(home, client):
 
 
 def verify(home, vault):
+    if read_config(home).get("native") is True:
+        check_native(automation_dir(home) / NATIVE_NAME)
     env = {k: v for k, v in os.environ.items() if not k.startswith("BRAIN_") and k not in ("VAULT_AUTOMATION_DIR", "VAULT_AUTOMATION")}
     env.update(environment(home, vault), HOME=str(home), USERPROFILE=str(home), PYTHONIOENCODING="utf-8")
     for check in ("validate", "hygiene"):
@@ -650,6 +677,10 @@ def main():
     parser.add_argument("--home", type=Path, default=Path.home(), help="Destination user home; also supports isolated testing")
     parser.add_argument("--vault", type=Path, help="Default: <home>/Documents/Brain")
     parser.add_argument("--apply", action="store_true", help="Write the previewed files")
+    engines = parser.add_mutually_exclusive_group()
+    engines.add_argument("--native", type=Path, metavar="PATH", help="Check and install a trusted brain-native executable")
+    engines.add_argument("--no-native", dest="native", action="store_const", const=False,
+                         help="Return to Python without deleting the installed executable")
     parser.add_argument("--replace-workflow", action="store_true", help="Back up and replace package files; merge boot rules, preserve real notes/state/schema")
     parser.add_argument("--persist-env", action="store_true", help="Set Windows user BRAIN paths; use only for the current user's real installation")
     parser.add_argument("--client", default="auto", help="Agent id (" + ", ".join(ADAPTERS) + "), a comma list, both (claude,codex), all detected; "
@@ -727,9 +758,11 @@ def main():
         if problems and doctor(args.client):
             print("Reopen your terminal to refresh PATH, then rerun this setup.")
             return 1
-        print(f"\nAgents: {args.client}\nVault: {vault}\nOnly three Brain skills, boot rules, writer and selected-agent configuration will be installed.")
+        print(f"\nAgents: {args.client}\nVault: {vault}\nSetup includes three Brain skills, boot rules, the writer and selected-agent configuration.")
+        if args.native:
+            print(f"Checking the requested Rust helper: {args.native}")
         try:
-            install(home, vault, client=args.client)
+            install(home, vault, client=args.client, native=args.native)
         except ValueError as exc:
             if "Existing workflow files differ" not in str(exc) and "Existing " not in str(exc):
                 raise
@@ -737,11 +770,11 @@ def main():
             if input("Back up and update these workflow files? Existing notes and unrelated settings will be kept. [y/N]: ").strip().lower() != "y":
                 return 1
             args.replace_workflow = True
-            install(home, vault, replace=True, client=args.client)
+            install(home, vault, replace=True, client=args.client, native=args.native)
         if input("Apply this installation? [y/N]: ").strip().lower() != "y":
             return 0
         args.apply = True
-    install(home, vault, args.apply, args.replace_workflow, args.client)
+    install(home, vault, args.apply, args.replace_workflow, args.client, args.native)
     env = environment(home, vault)
     if args.apply and args.persist_env:
         import winreg
