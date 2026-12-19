@@ -25,6 +25,14 @@ jobs:
           node-version: '22'
       - name: Enable optional PDF checks
         run: python -m pip install PyMuPDF==1.28.2
+      - name: Build the optional helper for integration tests
+        if: matrix.python == '3.13'
+        working-directory: native
+        shell: bash
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo build --release --locked
       - name: All workflow and isolated installation tests
         run: python -m unittest discover -s automation/tests -q
       - name: Build brain.pyz twice and run the suite from the bundle
@@ -38,6 +46,13 @@ jobs:
         run: node contrib/obsidian-links/test_vault_links.mjs
       - name: Optional Obsidian CLI helper (offline fixtures)
         run: python contrib/obsidian-cli/test_obsidian_read.py
+      - name: Publish the tested helper
+        if: matrix.python == '3.13' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: brain-native-${{ runner.os }}-${{ runner.arch }}
+          path: native/target/release/brain-native${{ runner.os == 'Windows' && '.exe' || '' }}
+          if-no-files-found: error
       # Two vendor endpoints outside this repository: informative, never a reason to fail a change here.
       - name: Official native CLI installers (no login or model calls)
         continue-on-error: true
