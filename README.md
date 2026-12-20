@@ -167,4 +167,4 @@ all three OS families using isolated homes, preservation/upgrade tests and
 source-bound checkpoint fixtures. Tests do not write your real vault or make
 paid model calls. GUI/account acceptance is a separate first-checkpoint step.
 
-[MIT license](LICENSE).
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).
