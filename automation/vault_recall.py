@@ -26,6 +26,7 @@ AS_OF = re.compile(r"\(as of ([^)]{6,40})\)", re.IGNORECASE)
 DEAD_END_HINT = re.compile(r"\b(failed|fails|broke|broken|did not work|didn't work|dead end|workaround|reverted|"
                            r"abandoned|do instead)\b", re.IGNORECASE)
 INLINE_CODE = re.compile(r"`[^`\n]*`")
+FENCE_MARKER = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 WIKILINK = re.compile(r"\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]")
 MAX_ITEM = 300
 SESSION_HEADING = re.compile(r"^## Session \d+\b")
@@ -40,7 +41,7 @@ def unfenced_lines(text):
     """Yield (line_number, line) outside fenced code blocks."""
     fence = None
     for number, line in enumerate(text.splitlines(), 1):
-        marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        marker = FENCE_MARKER.match(line)
         if marker:
             token = marker.group(1)
             if fence is None:
@@ -161,20 +162,26 @@ def rank_notes(corpus, terms):
     return _ranked((score_note(stem, text, terms), rel, stem) for stem, rel, text in corpus)
 
 
-def _native_scores(files, queries):
-    # Only a sibling of the installed controller may score notes. Never search PATH or the vault.
-    if not files or not NATIVE.is_file() or NATIVE.is_symlink() or brain_config().get("native") is not True:
+def native_scan(mode, request):
+    # Only run the installed sibling. Never search PATH or the vault.
+    if not NATIVE.is_file() or NATIVE.is_symlink():
         return None
-    # Python and Rust can bundle different Unicode case tables.
-    if any(not term.isascii() for terms in queries for term in terms):
+    config = brain_config()
+    if config.get("native") is not True or (mode == "links-v1" and config.get("native_version") != 2):
         return None
-    request = json.dumps([queries, [(path.stem.lower(), str(path)) for path in files.values()]])
     try:
-        result = subprocess.run([str(NATIVE), "rank-v1"], input=request.encode(), capture_output=True,
+        result = subprocess.run([str(NATIVE), mode], input=json.dumps(request).encode(), capture_output=True,
                                 check=True, timeout=30)
-        rows = json.loads(result.stdout)
-    except (OSError, ValueError, subprocess.SubprocessError):
+        return json.loads(result.stdout)
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
         return None
+
+
+def _native_scores(files, queries):
+    # Python and Rust can bundle different Unicode case tables.
+    if not files or any(not term.isascii() for terms in queries for term in terms):
+        return None
+    rows = native_scan("rank-v1", [queries, [(path.stem.lower(), str(path)) for path in files.values()]])
     if (isinstance(rows, list) and len(rows) == len(files)
             and all(isinstance(row, list) and len(row) == len(queries)
                     and all(type(n) is int and 0 <= n <= 17 * len(q) for n, q in zip(row, queries))
@@ -449,9 +456,12 @@ HANDOFF_HEADING = "## Handoff — resume here"
 HANDOFF_LIMIT = 3000  # the cap the handoff skill, template and Contract state
 
 
-def handoff_report(rel, text, report):
+def handoff_report(rel, text, report, lines=None):
     """Measurement only: a handoff older than its note, oversized, or under a nonstandard heading."""
-    lines = [line for _, line in unfenced_lines(text)]
+    if "## Handoff" not in text:
+        return
+    if lines is None:
+        lines = [line for _, line in unfenced_lines(text)]
     start = next((i for i, line in enumerate(lines) if line.startswith("## Handoff")), None)
     if start is None:
         return
@@ -477,8 +487,11 @@ def fact_freshness(vault, max_age_days=90):
         if is_daily(path):
             continue  # Daily history is dated by construction.
         text = read_text(path)
-        markers = 0
+        markers, lines = 0, []
         for number, line in unfenced_lines(text):
+            lines.append(line)
+            if "(" not in line:
+                continue
             # Inline code shows the convention; it is not a dated fact.
             for match in AS_OF.finditer(INLINE_CODE.sub("", line)):
                 markers += 1
@@ -493,7 +506,7 @@ def fact_freshness(vault, max_age_days=90):
         if path.name in VOLATILE_NOTES and markers == 0:
             fields, _ = frontmatter(text)
             unmarked.append({"path": rel, "updated": fields.get("updated")})
-        handoff_report(rel, text, handoffs)
+        handoff_report(rel, text, handoffs, lines)
     issues = stale or unparsed or unmarked
     return {"outcome": "needs_review" if issues else "passed", "max_age_days": max_age_days,
             "fresh_markers": fresh, "stale": stale, "unparsed": unparsed, "volatile_without_markers": unmarked,
@@ -523,9 +536,11 @@ def _clip_to(text, limit):
     return _byte_cap(" ".join(text.split()), limit)
 
 
-def latest_daily(vault):
+def latest_daily(vault, notes=None):
     """The newest dated daily note: day, Open line and session headings, read without the bodies."""
-    dailies = [p for p in vault.notes() if is_daily(p) and parse_day(p.stem)]
+    if notes is None:
+        notes = vault.notes()
+    dailies = [p for p in notes if is_daily(p) and parse_day(p.stem)]
     if not dailies:
         return None
     path = max(dailies, key=lambda p: p.stem)  # stems are ISO dates; month folders sort by month, not year
@@ -582,8 +597,10 @@ def session_brief(vault, automation_dir=None, cap=BRIEF_CAP):
     def add(priority, text):
         lines.append((priority, _clip_to(text, BRIEF_LINE)))
 
+    notes = None
     try:
-        daily, failure = latest_daily(vault), None
+        notes = vault.notes()
+        daily, failure = latest_daily(vault, notes), None
     except Exception as exc:
         daily, failure = None, exc
     if failure is not None:
@@ -609,7 +626,7 @@ def session_brief(vault, automation_dir=None, cap=BRIEF_CAP):
             add(7, f"Hook errors: {errors} in the last {HOOK_ERROR_DAYS} days; see {Path(automation_dir) / 'hook-errors.jsonl'}")
     try:
         from vault_hygiene import profile_drift  # lazy: keeps imports acyclic; any failure adds nothing
-        drift = profile_drift(vault)
+        drift = profile_drift(vault, notes)
         if drift["outcome"] == "needs_review":
             pending, names = len(drift["pending_profile_updates"]), [m["name"] for m in drift["missing_from_profile"]]
             tail = " Editing VAULT-INDEX needs owner approval."
