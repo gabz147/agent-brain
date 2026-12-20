@@ -179,8 +179,10 @@ def check_native(path):
     if not path.is_file() or path.is_symlink() or (os.name == "nt" and path.suffix.lower() != ".exe"):
         raise ValueError(f"Expected a regular brain-native executable at {path}")
     check = subprocess.run([str(path), "--version"], stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=True)
-    if check.stdout.strip() != b"brain-native-v1":
+    version = {b"brain-native-v1": 1, b"brain-native-v2": 2}.get(check.stdout.strip())
+    if version is None:
         raise ValueError(f"Incompatible brain-native executable: {path}")
+    return version
 
 
 def installation(home, vault, replace=False, client="both", native=None):
@@ -238,13 +240,16 @@ def installation(home, vault, replace=False, client="both", native=None):
     helper = auto / NATIVE_NAME
     if native is False:
         config.pop("native", None)
+        config.pop("native_version", None)
     elif native is not None:
         source = native.expanduser().absolute()
-        check_native(source)
+        config["native_version"] = check_native(source)
         add(helper, source.read_bytes())
         config["native"] = True
     elif config.get("native") is True:
-        check_native(helper)
+        config["native_version"] = check_native(helper)
+    enabled = config.get("native") is True
+    post_helper = helper if enabled and config["native_version"] == 2 else None
     add(home / ".agent-brain/config.json", config_bytes(home, vault, {*clients, *installed_clients(home)}, config), merge=True)
     for name in clients:
         adapter = ADAPTERS[name]
@@ -256,8 +261,8 @@ def installation(home, vault, replace=False, client="both", native=None):
                 if (scripts / retired).is_file():
                     add(scripts / retired, shim_bytes(name, event), merge=True)
         if hooks and hooks["format"] == "codex-hooks-json":
-            shell_log = bool((read_config(home).get("hooks") or {}).get("shell_log"))
-            merge_codex_hooks(home, add, replace, adapter, shell_log)
+            shell_log = bool((config.get("hooks") or {}).get("shell_log"))
+            merge_codex_hooks(home, add, replace, adapter, shell_log, post_helper)
         elif hooks and hooks["format"] == "antigravity-hooks-json":
             merge_antigravity_hooks(home, add, replace, adapter)
         target = instructions_path(adapter, home)
@@ -279,7 +284,7 @@ def installation(home, vault, replace=False, client="both", native=None):
     formats = {ADAPTERS[name]["settings"]["format"]: ADAPTERS[name] for name in clients if ADAPTERS[name].get("settings")}
     if "claude-settings-json" in formats:
         merge_claude(home, env, add, replace, formats["claude-settings-json"],
-                     helper if config.get("native") is True else None)
+                     helper if enabled else None, post_helper)
     if "codex-config-toml" in formats and tomllib is not None:
         target = expand(formats["codex-config-toml"]["settings"]["path"], home)
         original = target.read_text(encoding="utf-8-sig") if target.exists() else ""
@@ -340,7 +345,7 @@ def prune_retired_hooks(hooks):
             del hooks[event]
 
 
-def merge_claude(home, env, add, replace, adapter, helper=None):
+def merge_claude(home, env, add, replace, adapter, helper=None, post_helper=None):
     settings_path = expand(adapter["settings"]["path"], home)
     scripts = expand(adapter["hooks"]["scripts"], home) if adapter.get("hooks") else None
     settings = json.loads(settings_path.read_text(encoding="utf-8-sig")) if settings_path.exists() else {}
@@ -365,6 +370,9 @@ def merge_claude(home, env, add, replace, adapter, helper=None):
         if helper and hook["args"][1:] == ["claude", "PreToolUse"]:
             hook["args"] = ["guard-v1", hook["command"], hook["args"][0]]
             hook["command"] = str(helper)
+        elif post_helper and hook["args"][1:] == ["claude", "PostToolUse"]:
+            hook["args"] = ["post-v1", "claude", hook["command"], hook["args"][0]]
+            hook["command"] = str(post_helper)
         return name
     merge_hook_groups(hooks, snippet["hooks"], render, replace)
     add(settings_path, (json.dumps(settings, indent=2, ensure_ascii=False) + "\n").encode(), merge=True)
@@ -381,7 +389,7 @@ def shell_command(parts):
     return " ".join(f'"{part}"' for part in parts)
 
 
-def merge_codex_hooks(home, add, replace, adapter, shell_log=False):
+def merge_codex_hooks(home, add, replace, adapter, shell_log=False, post_helper=None):
     """Agent Brain's Codex hooks merged into hooks.json, keeping every unrelated hook."""
     target = expand(adapter["hooks"]["path"], home)
     scripts = expand(adapter["hooks"]["scripts"], home)
@@ -395,7 +403,13 @@ def merge_codex_hooks(home, add, replace, adapter, shell_log=False):
 
     def render(hook):
         name = hook.pop("script")
-        hook["command"] = shell_command([sys.executable, str(scripts / name), *hook.pop("args", [])])
+        args = hook.pop("args", [])
+        command = [sys.executable, str(scripts / name)]
+        if post_helper and args == ["codex", "PostToolUse"]:
+            command = [str(post_helper), "post-v1", "codex", *command]
+        else:
+            command.extend(args)
+        hook["command"] = shell_command(command)
         return name
     merge_hook_groups(data.setdefault("hooks", {}), snippet, render, replace)
     add(target, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode(), merge=True)

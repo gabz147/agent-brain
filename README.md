@@ -37,9 +37,9 @@ Missing Python? See [prerequisites and troubleshooting](docs/setup.md#prerequisi
 Prefer to inspect the download first? Use the
 [download-and-inspect method](docs/setup.md#download-and-inspect).
 
-For larger vaults or frequent Claude Code edits, the [optional Rust helper](docs/setup.md#optional-rust-helper)
-speeds up note scoring and checks ordinary code edits before Python starts. The
-default installation still needs only Python and Obsidian.
+For larger vaults or frequent code edits, the [optional Rust helper](docs/setup.md#optional-rust-helper)
+speeds up note scoring, link audits and routine edit hooks for Claude Code and
+Codex. The default installation still needs only Python and Obsidian.
 
 ### Release bundle (preview)
 

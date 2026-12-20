@@ -165,6 +165,24 @@ class RecallTests(Fixture):
         report = recall.fact_freshness(self.vault)
         self.assertEqual(report["volatile_without_markers"][0]["path"], "Machine Inventory.md")
 
+    def test_freshness_and_handoff_share_unfenced_lines(self):
+        self.write("Example.md", "\n~~~\n## Handoff hidden\n(as of 2000-01-01)\n~~~\n"
+                   "## Handoff example\nNext step (as of 2001-01-01)\n")
+        with patch.object(recall, "unfenced_lines", wraps=recall.unfenced_lines) as parse:
+            report = recall.fact_freshness(self.vault)
+        self.assertEqual(parse.call_count, len(self.vault.notes()))
+        self.assertEqual([row["as_of"] for row in report["stale"]], ["2001-01-01"])
+        self.assertEqual(report["handoffs"]["nonstandard_heading"][0]["heading"], "## Handoff example")
+
+    def test_brief_lists_notes_once_per_invocation(self):
+        self.drift_vault("2026-10-20T12:00")
+        with patch.object(self.vault, "notes", wraps=self.vault.notes) as listing:
+            recall.session_brief(self.vault)
+            self.assertEqual(listing.call_count, 1)
+            self.daily(day="2027-01-02")
+            self.assertIn("2027-01-02", recall.session_brief(self.vault))
+            self.assertEqual(listing.call_count, 2)
+
     def test_invalid_calendar_days_cannot_hide_notes_or_move_the_mark(self):
         self.write("Facts.md", "\n# Facts\n- Check this (as of February 30, 2026).\n")
         self.daily(day="2026-12-30")

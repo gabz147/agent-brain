@@ -1,4 +1,4 @@
-"""Read-only wikilink audit in pure Python: missing targets, ambiguous names, unmatched headings or blocks, orphans.
+"""Read-only wikilink audit: missing targets, ambiguous names, unmatched headings or blocks, orphans.
 
 It follows Obsidian's rules closely enough for a report, not as a parser of record: a bare name resolves by file
 name anywhere in the vault, a path resolves by suffix, `#Heading` and `#^block` are checked in the target. Archive
@@ -6,12 +6,12 @@ notes are not sources, though archived targets resolve. Nothing is fetched, crea
 """
 from __future__ import annotations
 
-from pathlib import Path
 import re
 
 from vault_core import SCHEMA, read_text
+from vault_recall import native_scan
 
-LINK = re.compile(r"(!?)\[\[([^\[\]|#^]*)((?:#\^?[^\[\]|]*)?)(?:\|[^\[\]]*)?\]\]")
+LINK = re.compile(r"\[\[([^\[\]|#^]*)((?:#\^?[^\[\]|]*)?)(?:\|[^\[\]]*)?\]\]")
 FENCE = re.compile(r"^(```|~~~).*?^\1[^\n]*$", re.S | re.M)
 INLINE = re.compile(r"`[^`\n]*`")
 HEADING = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$", re.M)
@@ -22,6 +22,38 @@ SHOWN = 20
 
 def _norm(text):
     return re.sub(r"\s+", " ", re.sub(r"[*_`\[\]]", "", text)).strip().lower()
+
+
+def _body(text):
+    if "```" in text or "~~~" in text:
+        text = FENCE.sub("", text)
+    return INLINE.sub("", text) if "`" in text else text
+
+
+def _links(text):
+    body = _body(text)
+    # Starting at the literal brackets lets the regex engine skip ordinary prose.
+    for match in LINK.finditer(body):
+        start = match.start()
+        yield start > 0 and body[start - 1] == "!", match[1], match[2]
+
+
+def _native_links(root, sources):
+    rows = native_scan("links-v1", [str(root / rel) for rel in sources])
+    if not isinstance(rows, list) or len(rows) != len(sources):
+        return None
+    for row in rows:
+        if not isinstance(row, list):
+            return None
+        for link in row:
+            if not isinstance(link, list) or len(link) != 3:
+                return None
+            embed, target, fragment = link
+            if not isinstance(embed, bool) or not isinstance(target, str) or not isinstance(fragment, str):
+                return None
+            if fragment and not fragment.startswith("#"):
+                return None
+    return rows
 
 
 def _files(root):
@@ -58,9 +90,11 @@ def audit(vault, full=False):
     report = {"missing": [], "ambiguous": [], "fragments": [], "orphans": []}
     incoming = {rel: 0 for rel in files if rel.suffix.lower() == ".md"}
     sources = [rel for rel in files if rel.suffix.lower() == ".md" and rel.parts[0] != ARCHIVE]
-    for rel in sources:
-        body = INLINE.sub("", FENCE.sub("", text_of(rel)))
-        for embed, target, fragment in LINK.findall(body):
+    # shortcut: note count estimates work, remeasure if typical note sizes or launch costs change.
+    rows = _native_links(root, sources) if len(sources) >= 192 else None
+    for i, rel in enumerate(sources):
+        extracted = rows[i] if rows is not None else _links(text_of(rel))
+        for embed, target, fragment in extracted:
             link = f"{'!' if embed else ''}[[{target}{fragment}]]"
             if not target.strip():
                 found = [rel]  # a same-note heading or block link
@@ -83,7 +117,7 @@ def audit(vault, full=False):
                     ok = fragment[2:] in BLOCK.findall(content)
                 else:
                     wanted = _norm(fragment[1:].split("#")[-1])
-                    ok = wanted in {_norm(h) for h in HEADING.findall(INLINE.sub("", FENCE.sub("", content)))}
+                    ok = wanted in {_norm(h) for h in HEADING.findall(_body(content))}
                 if not ok:
                     report["fragments"].append({"source": rel.as_posix(), "link": link})
     indexed = set(SCHEMA["index_folders"]) | {"10"}  # folders whose notes are expected to be linked from an index

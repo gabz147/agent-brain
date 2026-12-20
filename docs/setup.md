@@ -88,7 +88,7 @@ are disabled for another home so tests cannot install software into your account
 ## Optional Rust helper
 
 Python handles the normal installation. To enable the helper, use a trusted checkout
-and build it from the repository root with stable Rust and Cargo.
+and build it from the repository root with Rust 1.89 or newer and Cargo.
 
 ```sh
 cargo build --locked --release --manifest-path native/Cargo.toml
@@ -111,19 +111,29 @@ supplying the path. The version check only confirms protocol compatibility.
   Python sorts results and formats hits. No index is saved. A single query starts
   the helper at 128 eligible notes and a batch at 64. Smaller scans, non-ASCII
   queries and failed scoring calls use Python.
-- Claude Code's PreToolUse hook can approve a single existing code file directly.
-  Markdown, Obsidian settings, new files, multi-file edits and uncertain paths
-  go to the Python guard. These checks incur an extra process launch, as do checks
-  with an automation directory override in the environment. Post-edit validation,
-  logging, checkpoints and recovery stay in Python. Check any custom Windows audit
-  baseline after changing hook wiring.
+- For `links`, the helper can extract wikilinks and embeds from 192 or more source
+  notes. Python resolves the targets and checks headings and blocks. Smaller scans
+  and failed extractions use the Python scanner.
+- Claude Code's PreToolUse hook can approve a single existing ordinary file.
+  After a Claude Code edit or a single-file Codex patch, the helper can record
+  the event directly in the session log for an ordinary file outside the vault.
+  Both clients use the same file lock and durable log format as Python. The
+  helper writes timestamps in UTC.
+- Markdown, Obsidian settings, mixed patches and uncertain paths go through
+  Python. Delegated checks take an extra process launch. Directory overrides
+  can also trigger this fallback. Python retains vault validation, all note
+  writes, checkpoints and recovery.
 
-The executable lives beside `vaultctl.py`. Setup remembers the choice. To upgrade
-the helper, pass the new binary with `--native`. To switch back, run
-`python install.py --wizard --no-native` (use `python3` on macOS/Linux), include
-Claude Code if installed, and restart your clients. This restores Python hooks
-and leaves the disabled binary in place. Keep the file until the hook change
-is complete. Review any custom workflow differences before approving replacement.
+Setup remembers the choice and stores the executable beside `vaultctl.py`. The
+original v1 helper keeps scoring and Claude Code's pre-edit check. To enable link
+scanning and post-edit logging, pass the v2 binary with `--native`. To switch
+back to Python, run `python install.py --wizard --no-native` (use `python3` on
+macOS/Linux). Setup leaves the disabled executable in place.
+
+For either change, select all installed clients, review workflow differences
+before approving replacement and restart the clients. Keep the helper until the
+hook change is complete. Review updated Codex commands in `/hooks` and check
+any custom Windows audit baseline after changing hook wiring.
 
 ## Installed locations
 

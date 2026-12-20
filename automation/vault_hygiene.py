@@ -340,7 +340,7 @@ def _day_end(day):
     return dt.datetime.fromisoformat(day + "T23:59:59")
 
 
-def profile_drift(vault):
+def profile_drift(vault, notes=None):
     """Read-only check that the Who I Am profile covers recent Profile Updates and the active projects."""
     info = vault.inspect("VAULT-INDEX.md")
     text = info["text"] or ""
@@ -359,8 +359,11 @@ def profile_drift(vault):
             baseline = _marker_time(frontmatter(text)[0]["updated"])
         except (VaultError, KeyError, ValueError):
             baseline = dt.datetime.min
-    pending = []
-    for path in vault.notes():
+    pending, stems = [], {}
+    if notes is None:
+        notes = vault.notes()
+    for path in notes:
+        stems.setdefault(path.stem, path)
         if not is_daily(path) or path.stem < baseline.date().isoformat():
             continue
         rel = path.relative_to(vault.root).as_posix()
@@ -383,9 +386,6 @@ def profile_drift(vault):
                 if item and not item.lower().startswith("none") and session_at > baseline:
                     pending.append({"date": path.stem, "path": rel, "line": number, "session": session, "text": item})
     missing = []
-    stems = {}
-    for path in vault.notes():
-        stems.setdefault(path.stem, path)
     priorities = vault.inspect("Active Priorities.md")["text"] or ""
     lowered = who.lower()
     for section in ("Active Now", "Next"):
@@ -544,7 +544,7 @@ def hygiene(vault, fix=False, check_parity=True, home=None):
     if operations:
         report["commit"] = vault.commit(list(operations.values()), "automation", "Deterministic schema/index/priority hygiene")
     try:
-        report["profile_drift"] = profile_drift(vault)  # informational; never blocks the stamp
+        report["profile_drift"] = profile_drift(vault, notes)  # informational; never blocks the stamp
     except Exception as exc:
         report["profile_drift"] = {"outcome": "error", "error": str(exc)}
     report["outcome"] = "verified" if not report["issues"] else "needs_review"
