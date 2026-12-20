@@ -1,13 +1,16 @@
 [package]
 name = "brain-native"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+rust-version = "1.89"
 publish = false
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["now"] }
 memchr = "2"
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
 serde_json = "1"
+sha2 = "0.10"
 
 [profile.release]
 strip = true

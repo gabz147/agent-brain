@@ -41,6 +41,13 @@ class LinkTests(Fixture):
         self.assertEqual(report["counts"]["missing"], 0, report["missing"])
         self.assertEqual(report["counts"]["fragments"], 0, report["fragments"])
 
+    def test_embed_boundaries_aliases_and_hidden_links(self):
+        self.write("Source.md", "[[First]]![[Photo.png|tiny]] [[Plain#Part|label]]\n"
+                   "~~~example\n[[Hidden]]\n~~~\n`![[Ignored]]`\n[[Last]]!")
+        report = audit(self.vault, full=True)
+        self.assertEqual([item["link"] for item in report["missing"]],
+                         ["[[First]]", "![[Photo.png]]", "[[Plain#Part]]", "[[Last]]"])
+
     def test_help_write_lists_and_prints_contract_sections(self):
         base = ["--vault", str(REPO / "vault"), "--state", str(self.base / "s"), "--backups", str(self.base / "b"), "help", "write"]
         listing = main(base)
